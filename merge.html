@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <title>Склейка видео — YouTube Downloader</title>
+    <style>
+      :root {
+        --bg: #16161a;
+        --card: #222228;
+        --text: #f2f2f5;
+        --muted: #9a9aa6;
+        --accent: #ff3b30;
+      }
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      body {
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--bg);
+        color: var(--text);
+        font-family: "Segoe UI", system-ui, sans-serif;
+        font-size: 15px;
+      }
+      #card {
+        width: 440px;
+        background: var(--card);
+        border-radius: 14px;
+        padding: 22px;
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      h1 { font-size: 17px; font-weight: 600; }
+      #name { color: var(--muted); font-size: 13px; word-break: break-word; }
+      #status { line-height: 1.45; }
+      #status.error { color: #ff8a80; }
+      .bar {
+        height: 6px;
+        background: #33333c;
+        border-radius: 3px;
+        overflow: hidden;
+      }
+      #fill {
+        height: 100%;
+        width: 0%;
+        background: var(--accent);
+        border-radius: 3px;
+        transition: width 0.2s ease;
+      }
+      #fill.indeterminate {
+        width: 40% !important;
+        animation: indet 1.1s ease-in-out infinite;
+      }
+      @keyframes indet {
+        0% { margin-left: -40%; }
+        100% { margin-left: 100%; }
+      }
+      #hint { color: var(--muted); font-size: 12px; line-height: 1.4; }
+    </style>
+  </head>
+  <body>
+    <div id="card">
+      <h1>Склейка видео и звука</h1>
+      <div id="name"></div>
+      <div id="status">Загружаю задачу…</div>
+      <div class="bar"><div id="fill"></div></div>
+      <div id="hint">Не закрывай эту вкладку, пока идёт склейка.</div>
+    </div>
+    <script src="ffmpeg/ffmpeg.js"></script>
+    <script src="merge.js"></script>
+  </body>
+</html>
