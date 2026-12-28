@@ -28,6 +28,27 @@
         color: var(--muted);
         line-height: 1.5;
       }
+      .grant {
+        margin-top: 12px;
+        width: 100%;
+        background: var(--accent);
+        color: #fff;
+        border: none;
+        border-radius: 10px;
+        padding: 11px 12px;
+        cursor: pointer;
+        font-size: 13px;
+        font-weight: 600;
+        transition: background 0.15s ease;
+      }
+      .grant:hover { background: var(--accent-dark); }
+      .grant:active { transform: scale(0.99); }
+      .grant:disabled { opacity: 0.6; cursor: default; }
+      .permission-error {
+        margin-top: 8px;
+        color: #ff8a80;
+        font-size: 11px;
+      }
       .video-card {
         display: flex;
         gap: 10px;
@@ -127,6 +148,11 @@
       </div>
       <div id="state-nowatch" class="state hidden">
         Открой видео на YouTube<br />и нажми на значок расширения.
+      </div>
+      <div id="state-permission" class="state hidden">
+        <div>Чтобы скачивать видео, разреши расширению доступ к YouTube и googlevideo.</div>
+        <button id="grant" class="grant">Разрешить доступ</button>
+        <div id="permission-error" class="permission-error"></div>
       </div>
       <div id="content" class="hidden">
         <div class="video-card">

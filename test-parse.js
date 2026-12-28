@@ -33,6 +33,8 @@ require("./video.js");
   if (!choices.length) throw new Error("нет вариантов");
   if (!choices.some((c) => c.id === "merge-best")) throw new Error("нет merge-best");
   if (!choices.some((c) => c.id === "audio")) throw new Error("нет audio-only");
+  if (!choices.every((c) => c.download.merge || c.download.mime))
+    throw new Error("у прямых форматов нет mime");
   console.log("OK");
 })().catch((e) => {
   console.error("FAIL:", e.message);

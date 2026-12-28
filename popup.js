@@ -1,8 +1,28 @@
 // Логика попапа: показывает видео и варианты скачивания.
 "use strict";
 
+const ext = globalThis.browser || globalThis.chrome;
 const $ = (sel) => document.querySelector(sel);
-const STATES = ["state-loading", "state-error", "state-nowatch", "content"];
+const STATES = [
+  "state-loading",
+  "state-error",
+  "state-nowatch",
+  "state-permission",
+  "content",
+];
+const HOST_ORIGINS = [
+  "*://*.youtube.com/*",
+  "*://*.googlevideo.com/*",
+  "*://*.ytimg.com/*",
+];
+const MERGE_STATUS_TEXT = {
+  downloading: "Скачиваю поток…",
+  prep: "Готовлю склейку…",
+  queued: "Передаю задачу склейки…",
+  loading: "Загружаю ffmpeg (при первом запуске — пара секунд)…",
+  ffmpeg: "Склеиваю видео и звук…",
+  merging: "Склеиваю видео и звук…",
+};
 
 function showState(id) {
   for (const s of STATES) $("#" + s).classList.toggle("hidden", s !== id);
@@ -12,6 +32,7 @@ function showState(id) {
 const activeDownloads = new Map(); // downloadId -> percent (0..1)
 let mergeState = null; // { text, percent | null }
 let errorMsg = null;
+let currentTabId = null;
 
 function refreshStatus() {
   const box = $("#status");
@@ -49,12 +70,12 @@ function refreshStatus() {
   box.classList.add("hidden");
 }
 
-chrome.downloads.onCreated.addListener((item) => {
+ext.downloads.onCreated.addListener((item) => {
   activeDownloads.set(item.id, item.percentComplete || 0);
   refreshStatus();
 });
 
-chrome.downloads.onChanged.addListener((delta) => {
+ext.downloads.onChanged.addListener((delta) => {
   if (!activeDownloads.has(delta.id)) return;
   if (delta.progress && typeof delta.progress.current === "number") {
     activeDownloads.set(delta.id, delta.progress.current);
@@ -68,26 +89,22 @@ chrome.downloads.onChanged.addListener((delta) => {
   refreshStatus();
 });
 
-chrome.runtime.onMessage.addListener((msg) => {
+ext.runtime.onMessage.addListener((msg) => {
   if (!msg) return;
   switch (msg.type) {
     case "merge-status":
       mergeState = {
-        text:
-          msg.status === "prep"
-            ? "Готовлю склейку…"
-            : msg.status === "queued"
-            ? "Передаю задачу склейки…"
-            : msg.status === "loading"
-            ? "Загружаю ffmpeg (при первом запуске — пара секунд)…"
-            : "Склеиваю видео и звук…",
+        text: MERGE_STATUS_TEXT[msg.status] || "Склеиваю видео и звук…",
         percent: null,
       };
       refreshStatus();
       break;
     case "merge-progress":
       mergeState = {
-        text: "Склеиваю видео и звук… " + Math.round(msg.progress * 100) + "%",
+        text:
+          (msg.phase === "download" ? "Скачиваю поток… " : "Склеиваю видео и звук… ") +
+          Math.round(msg.progress * 100) +
+          "%",
         percent: msg.progress,
       };
       refreshStatus();
@@ -133,14 +150,19 @@ function renderChoices(info) {
 
 function startDownload(choice) {
   errorMsg = null;
-  if (choice.download.merge) {
-    mergeState = { text: "Готовлю склейку…", percent: null };
-    refreshStatus();
-  }
-  chrome.runtime.sendMessage({
+  mergeState = { text: "Готовлю загрузку…", percent: null };
+  refreshStatus();
+  const promise = ext.runtime.sendMessage({
     type: "download",
     download: choice.download,
     saveAs: $("#saveas").checked,
+    tabId: currentTabId,
+  });
+  // Если фон недоступен — покажем ошибку в попапе.
+  Promise.resolve(promise).catch((e) => {
+    mergeState = null;
+    errorMsg = "Ошибка: " + ((e && e.message) || e);
+    refreshStatus();
   });
 }
 
@@ -150,23 +172,26 @@ async function loadInfo(tab, url) {
   return YTDL.getVideoInfoSmart(tab, url);
 }
 
-// --- Инициализация ---
-async function init() {
-  const st = await chrome.storage.local.get("saveAs");
-  const saveAsBox = $("#saveas");
-  saveAsBox.checked = !!st.saveAs;
-  saveAsBox.addEventListener("change", () => {
-    chrome.storage.local.set({ saveAs: saveAsBox.checked });
-  });
+// В Firefox/Zen доступ к сайтам в MV3 выдаётся не автоматически.
+async function hasPermissions() {
+  try {
+    return await ext.permissions.contains({ origins: HOST_ORIGINS });
+  } catch (e) {
+    // API недоступен (например, старый Chrome) — просто пробуем работать.
+    return true;
+  }
+}
 
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+async function startLookup() {
+  showState("state-loading");
+  const [tab] = await ext.tabs.query({ active: true, currentWindow: true });
   const url = tab && tab.url;
   if (!url || !/^https:\/\/(www\.|m\.)?youtube\.com\/(watch\?|shorts\/)/.test(url)) {
     showState("state-nowatch");
     return;
   }
+  currentTabId = tab.id != null ? tab.id : null;
 
-  showState("state-loading");
   try {
     const info = await loadInfo(tab, url);
     if (!info) throw new Error("не понял, что это за страница");
@@ -179,7 +204,7 @@ async function init() {
     showState("content");
     // Показываем прогресс уже идущих скачиваний (фильтр на нашей стороне:
     // некоторые браузеры не принимают status в query).
-    const running = await chrome.downloads.search({});
+    const running = await ext.downloads.search({});
     for (const item of running) {
       if ((item.state || item.status) === "in_progress") {
         activeDownloads.set(item.id, item.percentComplete || 0);
@@ -192,5 +217,45 @@ async function init() {
     showState("state-error");
   }
 }
+
+// --- Инициализация ---
+async function init() {
+  const saveAsBox = $("#saveas");
+  try {
+    const st = await ext.storage.local.get("saveAs");
+    saveAsBox.checked = !!st.saveAs;
+  } catch (e) {
+    // не критично
+  }
+  saveAsBox.addEventListener("change", () => {
+    ext.storage.local.set({ saveAs: saveAsBox.checked });
+  });
+
+  if (!(await hasPermissions())) {
+    showState("state-permission");
+    return;
+  }
+  await startLookup();
+}
+
+$("#grant").addEventListener("click", async () => {
+  const btn = $("#grant");
+  const errEl = $("#permission-error");
+  errEl.textContent = "";
+  btn.disabled = true;
+  try {
+    const granted = await ext.permissions.request({ origins: HOST_ORIGINS });
+    if (granted) {
+      await startLookup();
+    } else {
+      errEl.textContent =
+        "Доступ не выдан. Без него расширение не сможет получить форматы видео.";
+    }
+  } catch (e) {
+    errEl.textContent = "Не получилось запросить доступ: " + ((e && e.message) || e);
+  } finally {
+    btn.disabled = false;
+  }
+});
 
 init();

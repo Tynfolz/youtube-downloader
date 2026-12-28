@@ -3,6 +3,8 @@
 (function () {
   "use strict";
 
+  const ext = globalThis.browser || globalThis.chrome;
+
   const QUALITY_LABELS = {
     tiny: "144p",
     small: "240p",
@@ -38,6 +40,7 @@
     return {
       itag: f.itag,
       url: f.url,
+      mime: f.mimeType || "",
       isVideo,
       isAudio,
       // Есть ли в этом потоке звук (объединённый формат progressive).
@@ -294,6 +297,20 @@
       }
     }
 
+    // Возвращаем строкой: так результат точно переносится между мирами
+    // в Chrome и Firefox (structured clone / JSON).
+    function pack() {
+      let bestJson = null;
+      if (best) {
+        try {
+          bestJson = JSON.stringify(best);
+        } catch (e) {
+          log.push("ответ плеера: " + ((e && e.message) || e));
+        }
+      }
+      return { bestJson, log };
+    }
+
     try {
       const mp = document.getElementById("movie_player");
       const pr =
@@ -303,7 +320,7 @@
       log.push("плеер: " + ((e && e.message) || e));
     }
 
-    if (bestH >= 2160) return { best, log };
+    if (bestH >= 2160) return pack();
 
     const cfg = (window.ytcfg && window.ytcfg.data_) || {};
     const key = cfg.INNERTUBE_API_KEY || fallbackKey;
@@ -354,7 +371,7 @@
         log.push(c.name + ": " + ((e && e.message) || e));
       }
     }
-    return { best, log };
+    return pack();
   }
 
   // Полный сбор info о видео с вкладки: проба на странице → иначе обычный fetch.
@@ -364,18 +381,25 @@
     let pageInfo = null;
     if (tab && tab.id != null && videoId) {
       try {
-        const [res] = await chrome.scripting.executeScript({
+        const [res] = await ext.scripting.executeScript({
           target: { tabId: tab.id },
           world: "MAIN",
           args: [videoId, PLAYER_CLIENTS, INNERTUBE_KEY],
           func: tabProbe,
         });
+        if (res && res.error) {
+          log.push("вкладка: " + ((res.error && res.error.message) || res.error));
+        }
         const out = res && res.result;
         if (out) {
-          log = (out.log || []).slice();
-          if (out.best) {
-            pageInfo = infoFromPlayerResponse(out.best);
-            if (pageInfo) pageInfo.source = "страница";
+          log = log.concat(out.log || []);
+          if (out.bestJson) {
+            try {
+              pageInfo = infoFromPlayerResponse(JSON.parse(out.bestJson));
+              if (pageInfo) pageInfo.source = "страница";
+            } catch (e) {
+              log.push("разбор ответа: " + ((e && e.message) || e));
+            }
           }
         }
       } catch (e) {
@@ -461,7 +485,11 @@
           id: "direct-" + v.itag,
           label: label,
           note: "готовый файл (" + v.container + ")",
-          download: { url: v.url, filename: filenameFor(info, label, v.container) },
+          download: {
+            url: v.url,
+            filename: filenameFor(info, label, v.container),
+            mime: v.mime,
+          },
         });
       } else {
         // Только видео — нужен звук, склеиваем через ffmpeg.
@@ -484,7 +512,11 @@
             id: "video-" + v.itag,
             label: label,
             note: "без звука",
-            download: { url: v.url, filename: filenameFor(info, label, v.container) },
+            download: {
+              url: v.url,
+              filename: filenameFor(info, label, v.container),
+              mime: v.mime,
+            },
           });
         }
       }
@@ -514,7 +546,11 @@
           id: "best",
           label: "Лучшее качество",
           note: label || "только видео",
-          download: { url: bestVideo.url, filename: filenameFor(info, label, bestVideo.container) },
+          download: {
+            url: bestVideo.url,
+            filename: filenameFor(info, label, bestVideo.container),
+            mime: bestVideo.mime,
+          },
         });
       }
     }
@@ -528,14 +564,15 @@
           return mp4(b) - mp4(a) || (b.bitrate || 0) - (a.bitrate || 0);
         })[0] || null;
     if (bestAudio) {
-      const ext = bestAudio.container === "mp4" ? "m4a" : "webm";
+      const audioExt = bestAudio.container === "mp4" ? "m4a" : "webm";
       choices.push({
         id: "audio",
         label: "Только звук",
-        note: ext === "m4a" ? "m4a" : "opus",
+        note: audioExt === "m4a" ? "m4a" : "opus",
         download: {
           url: bestAudio.url,
-          filename: sanitizeFilename(info.title) + " [audio]." + ext,
+          filename: sanitizeFilename(info.title) + " [audio]." + audioExt,
+          mime: bestAudio.mime,
         },
       });
     }
