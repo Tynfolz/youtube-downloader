@@ -1,6 +1,6 @@
 // Вкладка загрузки: открывается расширением, скачивает потоки через контекст
-// вкладки YouTube (googlevideo режет прямые запросы), при склейке соединяет
-// видео + звук через ffmpeg.wasm и отдаёт готовый файл в загрузки.
+// вкладки YouTube (googlevideo режет прямые запросы и большие Range-запросы),
+// при склейке соединяет видео + звук через ffmpeg.wasm и отдаёт файл в загрузки.
 "use strict";
 
 const ext = globalThis.browser || globalThis.chrome;
@@ -9,10 +9,58 @@ const $ = (s) => document.querySelector(s);
 const statusEl = $("#status");
 const fillEl = $("#fill");
 const hintEl = $("#hint");
+const logEl = $("#log");
 
 let ffmpeg = null;
+let lastProgressAt = 0;
+let lastProgressLog = 0;
 let lastLog = "";
 let activeTabId = null;
+
+function fmtBytes(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + " МБ";
+  if (n >= 1024) return Math.round(n / 1024) + " КБ";
+  return n + " Б";
+}
+
+function ts() {
+  const d = new Date();
+  const p = (n) => String(n).padStart(2, "0");
+  return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+function logStep(text) {
+  const line = "[" + ts() + "] " + text;
+  if (logEl) {
+    logEl.textContent += (logEl.textContent ? "\n" : "") + line;
+    const lines = logEl.textContent.split("\n");
+    if (lines.length > 80) logEl.textContent = lines.slice(-80).join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
+  }
+  try {
+    (window.__ytdlSteps = window.__ytdlSteps || []).push(line);
+  } catch (e) {
+    // не критично
+  }
+}
+
+function withTimeout(promise, ms, label) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error("таймаут " + Math.round(ms / 1000) + " с: " + label));
+    }, ms);
+    Promise.resolve(promise).then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
 
 function setStatus(text, percent, isError) {
   statusEl.textContent = text;
@@ -40,17 +88,28 @@ async function getFFmpeg() {
   const ff = new FFmpegWASM.FFmpeg();
   ff.on("progress", ({ progress }) => {
     const p = Math.max(0, Math.min(1, progress || 0));
+    lastProgressAt = Date.now();
     setStatus("Склеиваю видео и звук… " + Math.round(p * 100) + "%", p);
     notify({ type: "merge-progress", phase: "merge", progress: p });
+    if (Date.now() - lastProgressLog > 2000) {
+      lastProgressLog = Date.now();
+      logStep("ffmpeg: " + Math.round(p * 100) + "%");
+    }
   });
   ff.on("log", ({ message }) => {
     const s = String(message);
     if (s.includes("Error") || s.includes("error")) lastLog = s;
   });
-  await ff.load({
-    coreURL: ext.runtime.getURL("ffmpeg/ffmpeg-core.js"),
-    wasmURL: ext.runtime.getURL("ffmpeg/ffmpeg-core.wasm"),
-  });
+  logStep("Загружаю ffmpeg…");
+  await withTimeout(
+    ff.load({
+      coreURL: ext.runtime.getURL("ffmpeg/ffmpeg-core.js"),
+      wasmURL: ext.runtime.getURL("ffmpeg/ffmpeg-core.wasm"),
+    }),
+    120000,
+    "загрузка ffmpeg"
+  );
+  logStep("ffmpeg загружен");
   ffmpeg = ff;
   return ff;
 }
@@ -67,12 +126,14 @@ async function diagTab(tab, url) {
         const tests = [
           ["1024б", { Range: "bytes=0-1023" }],
           ["1МБ", { Range: "bytes=0-1048575" }],
-          ["8МБ", { Range: "bytes=0-8388607" }],
           ["без Range", {}],
         ];
         for (const [name, headers] of tests) {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 12000);
           try {
-            const r = await fetch(u, { headers });
+            const r = await fetch(u, { headers, signal: ctrl.signal });
+            clearTimeout(timer);
             let snippet = "";
             if (!r.ok) {
               try {
@@ -81,7 +142,10 @@ async function diagTab(tab, url) {
             }
             out.push(name + ": " + r.status + (snippet ? " («" + snippet + "»)" : ""));
           } catch (e) {
-            out.push(name + ": ошибка " + ((e && e.message) || e));
+            clearTimeout(timer);
+            const msg =
+              e && e.name === "AbortError" ? "таймаут 12 с" : (e && e.message) || e;
+            out.push(name + ": ошибка " + msg);
           }
         }
         return out;
@@ -145,110 +209,239 @@ function b64ToU8(b64) {
 async function fetchBytesViaTab(url, label) {
   const tab = await getYoutubeTab();
   if (!tab) throw new Error("нет открытой вкладки YouTube");
+  logStep(
+    "Вкладка YouTube: id=" + tab.id + ", " + (tab.url || "url неизвестен")
+  );
+
   // googlevideo режет большие диапазоны (8 МБ → 403), поэтому подбираем
   // размер куска: при 403/413/416 уменьшаем его вдвое.
   let chunk = 4 * 1024 * 1024;
   const MIN_CHUNK = 262144;
-  let out = null;
   let off = 0;
   let total = null;
+  let out = null;
+  const parts = [];
+  let lastLogged = 0;
+
   while (true) {
     const end = total !== null ? Math.min(off + chunk, total) - 1 : off + chunk - 1;
+    const requested = end - off + 1;
     let res;
     try {
-      [res] = await ext.scripting.executeScript({
-        target: { tabId: tab.id },
-        world: "MAIN",
-        args: [url, off, end],
-        func: async (u, start, stop) => {
-          try {
-            const r = await fetch(u, {
-              headers: { Range: "bytes=" + start + "-" + stop },
-            });
-            if (r.status !== 200 && r.status !== 206) {
-              return { error: "HTTP " + r.status };
+      [res] = await withTimeout(
+        ext.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: "MAIN",
+          args: [url, off, end],
+          func: async (u, start, stop) => {
+            const ctrl = new AbortController();
+            const timer = setTimeout(() => ctrl.abort(), 40000);
+            try {
+              const r = await fetch(u, {
+                headers: { Range: "bytes=" + start + "-" + stop },
+                signal: ctrl.signal,
+              });
+              if (r.status !== 200 && r.status !== 206) {
+                clearTimeout(timer);
+                return { error: "HTTP " + r.status, status: r.status };
+              }
+              const buf = new Uint8Array(await r.arrayBuffer());
+              clearTimeout(timer);
+              let total = null;
+              const cr = r.headers.get("content-range");
+              if (cr) {
+                const m = cr.match(/\/(\d+)\s*$/);
+                if (m) total = parseInt(m[1], 10);
+              }
+              let s = "";
+              const step = 0x8000;
+              for (let i = 0; i < buf.length; i += step) {
+                s += String.fromCharCode.apply(null, buf.subarray(i, i + step));
+              }
+              return { b64: btoa(s), total, status: r.status };
+            } catch (e) {
+              clearTimeout(timer);
+              const msg =
+                e && e.name === "AbortError"
+                  ? "таймаут 40 с"
+                  : (e && e.message) || String(e);
+              return { error: msg };
             }
-            const buf = new Uint8Array(await r.arrayBuffer());
-            let total = null;
-            const cr = r.headers.get("content-range");
-            if (cr) {
-              const m = cr.match(/\/(\d+)\s*$/);
-              if (m) total = parseInt(m[1], 10);
-            }
-            let s = "";
-            const step = 0x8000;
-            for (let i = 0; i < buf.length; i += step) {
-              s += String.fromCharCode.apply(null, buf.subarray(i, i + step));
-            }
-            return { b64: btoa(s), total };
-          } catch (e) {
-            return { error: (e && e.message) || String(e) };
-          }
-        },
-      });
+          },
+        }),
+        60000,
+        "запрос куска " + off
+      );
     } catch (e) {
       throw new Error("вкладка: " + ((e && e.message) || e));
     }
+
     let info = res && res.result;
     if (!info && res && res.error) {
       info = {
-        error: "ошибка вкладки: " + ((res.error && res.error.message) || res.error),
+        error:
+          "ошибка вкладки: " + ((res.error && res.error.message) || res.error),
       };
     }
-    if (info && info.error && /^HTTP (403|413|416)/.test(info.error) && chunk > MIN_CHUNK) {
-      chunk = Math.floor(chunk / 2);
-      setStatus(
-        label + "… (кусок " + Math.round(chunk / 1024) + " КБ)",
-        null
-      );
-      notify({ type: "merge-status", status: "downloading" });
-      continue;
-    }
-    if (!info || info.error) {
+
+    const desc = info
+      ? info.error
+        ? info.error
+        : "HTTP " +
+          info.status +
+          ", " +
+          fmtBytes(Math.floor(((info.b64 || "").length * 3) / 4)) +
+          ", размер " +
+          (typeof info.total === "number" && info.total > 0
+            ? fmtBytes(info.total)
+            : "неизвестен")
+      : "нет ответа";
+    logStep(
+      label +
+        ": кусок " +
+        fmtBytes(off) +
+        "–" +
+        fmtBytes(end) +
+        " → " +
+        desc
+    );
+
+    if (info && info.error) {
+      const http416AtEnd =
+        /^HTTP 416/.test(info.error) && off > 0 && total === null;
+      if (http416AtEnd) break;
+      if (/^HTTP (403|413|416)/.test(info.error) && chunk > MIN_CHUNK) {
+        chunk = Math.floor(chunk / 2);
+        setStatus(
+          label + "… (кусок " + Math.round(chunk / 1024) + " КБ)",
+          null
+        );
+        notify({ type: "merge-status", status: "downloading" });
+        continue;
+      }
       let diag = [];
-      if (off === 0) diag = await diagTab(tab, url);
+      if (off === 0) {
+        try {
+          diag = await withTimeout(diagTab(tab, url), 30000, "диагностика");
+        } catch (e) {
+          diag = ["диагностика: " + ((e && e.message) || e)];
+        }
+      }
       throw new Error(
         ((info && info.error) || "нет ответа") +
           (diag.length ? " [" + diag.join(" | ") + "]" : "")
       );
     }
+
     const part = b64ToU8(info.b64);
-    if (total === null) {
-      total = info.total !== null && info.total !== undefined ? info.total : part.length;
+
+    // Если размер файла стал известен — переходим на заранее выделенный буфер.
+    if (total === null && typeof info.total === "number" && info.total > 0) {
+      total = info.total;
       out = new Uint8Array(total);
+      if (parts.length) {
+        let pos = 0;
+        for (const p of parts) {
+          out.set(p, pos);
+          pos += p.length;
+        }
+        parts.length = 0;
+      }
     }
-    if (off + part.length > out.length) {
-      const grown = new Uint8Array(off + part.length);
-      grown.set(out.subarray(0, off));
-      out = grown;
+    if (out) {
+      if (off + part.length > out.length) {
+        const grown = new Uint8Array(off + part.length);
+        grown.set(out.subarray(0, off));
+        out = grown;
+      }
+      out.set(part, off);
+    } else {
+      // Content-Range может быть недоступен из-за CORS — тогда копим куски
+      // и определяем конец файла по неполному последнему куску.
+      parts.push(part);
     }
-    out.set(part, off);
     off += part.length;
+
     const p = total ? off / total : null;
     setStatus(
-      label + "…" + (p !== null ? " " + Math.round(p * 100) + "%" : ""),
+      label +
+        "… " +
+        (p !== null ? Math.round(p * 100) + "% (" : "") +
+        fmtBytes(off) +
+        (p !== null ? ")" : ""),
       p
     );
-    if (p !== null) notify({ type: "merge-progress", phase: "download", progress: p });
-    if (part.length === 0 || (total && off >= total)) break;
+    if (p !== null) {
+      notify({ type: "merge-progress", phase: "download", progress: p });
+    }
+    if (off - lastLogged >= 4 * 1024 * 1024) {
+      lastLogged = off;
+      logStep(label + ": " + fmtBytes(off) + (total ? " / " + fmtBytes(total) : ""));
+    }
+
+    if (part.length === 0) break;
+    if (info.status === 200) break; // сервер отдал файл целиком
+    if (total !== null) {
+      if (off >= total) break;
+    } else if (part.length < requested) {
+      // Короткий кусок = конец файла (Content-Range недоступен).
+      total = off;
+      break;
+    } else if (part.length > requested) {
+      total = off;
+      break;
+    }
   }
-  return out.subarray(0, off);
+
+  let buf;
+  if (out) {
+    buf = out.length === off ? out : out.subarray(0, off);
+  } else {
+    buf = new Uint8Array(off);
+    let pos = 0;
+    for (const p of parts) {
+      buf.set(p, pos);
+      pos += p.length;
+    }
+  }
+  logStep(label + " готов: " + fmtBytes(off));
+  return buf;
 }
 
 async function fetchBytes(url, label) {
   let why = "";
   try {
-    const res = await fetch(url, { credentials: "include" });
-    if (res.ok) return new Uint8Array(await res.arrayBuffer());
-    why = "HTTP " + res.status;
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 30000);
+    try {
+      const res = await fetch(url, { credentials: "include", signal: ctrl.signal });
+      if (res.ok) {
+        const data = new Uint8Array(await res.arrayBuffer());
+        clearTimeout(timer);
+        logStep("Прямой fetch: HTTP " + res.status + ", " + fmtBytes(data.length));
+        return data;
+      }
+      why = "HTTP " + res.status;
+    } finally {
+      clearTimeout(timer);
+    }
   } catch (e) {
-    why = "ошибка " + ((e && e.message) || e);
+    why =
+      e && e.name === "AbortError"
+        ? "таймаут 30 с"
+        : "ошибка " + ((e && e.message) || e);
   }
+  logStep("Прямой fetch: " + why + " → качаю через вкладку YouTube");
   try {
     return await fetchBytesViaTab(url, label);
   } catch (e) {
     throw new Error(
-      "Поток не скачался: " + why + " (вкладка: " + ((e && e.message) || e) + ")" + expireInfo(url)
+      "Поток не скачался: " +
+        why +
+        " (вкладка: " +
+        ((e && e.message) || e) +
+        ")" +
+        expireInfo(url)
     );
   }
 }
@@ -264,8 +457,14 @@ async function saveBlob(blob, filename, saveAs) {
       filename,
       saveAs: !!saveAs,
     });
+    logStep("downloads.download → id " + id);
   } catch (e) {
     try {
+      logStep(
+        "downloads.download не сработал (" +
+          ((e && e.message) || e) +
+          "), сохраняю через <a download>"
+      );
       const a = document.createElement("a");
       a.href = url;
       a.download = filename;
@@ -300,6 +499,14 @@ async function handleJob(job) {
     $("#heading").textContent = heading;
     $("#name").textContent = job.filename || "";
     activeTabId = job.tabId != null ? job.tabId : null;
+    logStep(
+      "Задача: " +
+        (isMerge ? "склейка" : "загрузка") +
+        ", файл: " +
+        (job.filename || "?") +
+        ", id вкладки: " +
+        activeTabId
+    );
 
     if (!isMerge) {
       notify({ type: "merge-status", status: "downloading" });
@@ -315,10 +522,12 @@ async function handleJob(job) {
           : "video/mp4");
       const blob = new Blob([buf], { type });
       setStatus("Сохраняю файл…", null);
+      logStep("Сохраняю файл (" + fmtBytes(blob.size) + ")…");
       await saveBlob(blob, name, job.saveAs);
       setStatus("Готово! Файл сохраняется: " + name, 1);
       hintEl.textContent = "Эту вкладку можно закрыть.";
       notify({ type: "merge-done" });
+      logStep("Готово");
       return;
     }
 
@@ -334,28 +543,60 @@ async function handleJob(job) {
     const outName = "output." + (isWebm ? "webm" : "mp4");
 
     const vBuf = await fetchBytes(job.videoUrl, "Скачиваю видео");
+    logStep("Видео скачано: " + fmtBytes(vBuf.length));
     setStatus("Скачиваю звуковую дорожку…", null);
     const aBuf = await fetchBytes(job.audioUrl, "Скачиваю звук");
+    logStep("Звук скачан: " + fmtBytes(aBuf.length));
 
     setStatus("Загружаю ffmpeg (при первом запуске — пара секунд)…", null);
     notify({ type: "merge-status", status: "loading" });
     const ff = await ffPromise;
-    await ff.writeFile(vName, vBuf);
-    await ff.writeFile(aName, aBuf);
+
+    logStep("Передаю файлы в ffmpeg…");
+    await withTimeout(ff.writeFile(vName, vBuf), 90000, "запись видео в ffmpeg");
+    await withTimeout(ff.writeFile(aName, aBuf), 90000, "запись звука в ffmpeg");
+    logStep("Файлы переданы, запускаю ffmpeg");
 
     setStatus("Склеиваю видео и звук…", 0);
     notify({ type: "merge-status", status: "ffmpeg" });
-    const code = await ff.exec(["-i", vName, "-i", aName, "-c", "copy", outName]);
+    lastProgressAt = Date.now();
+    const execPromise = ff.exec(["-i", vName, "-i", aName, "-c", "copy", outName]);
+    execPromise.catch(() => {});
+    let stallTimer = null;
+    const watchdog = new Promise((_, reject) => {
+      stallTimer = setInterval(() => {
+        if (Date.now() - lastProgressAt > 90000) {
+          clearInterval(stallTimer);
+          reject(
+            new Error(
+              "ffmpeg завис: нет прогресса 90 с (возможно, не хватило памяти или поток повреждён)"
+            )
+          );
+        }
+      }, 5000);
+    });
+    let code;
+    try {
+      code = await Promise.race([execPromise, watchdog]);
+    } finally {
+      clearInterval(stallTimer);
+    }
+    logStep("ffmpeg завершился, код " + code);
     if (code !== 0) {
       throw new Error(
         "ffmpeg завершился с кодом " + code + (lastLog ? ": " + lastLog : "")
       );
     }
 
-    const data = await ff.readFile(outName);
+    const data = await withTimeout(
+      ff.readFile(outName),
+      60000,
+      "чтение результата ffmpeg"
+    );
     const blob = new Blob([data], {
       type: isWebm ? "video/webm" : "video/mp4",
     });
+    logStep("Результат ffmpeg: " + fmtBytes(blob.size));
 
     // Освобождаем память ffmpeg.
     Promise.all([
@@ -365,12 +606,15 @@ async function handleJob(job) {
     ]);
 
     setStatus("Сохраняю файл…", null);
+    logStep("Сохраняю файл…");
     await saveBlob(blob, job.filename, job.saveAs);
     setStatus("Готово! Файл сохраняется: " + job.filename, 1);
     hintEl.textContent = "Эту вкладку можно закрыть.";
     notify({ type: "merge-done" });
+    logStep("Готово");
   } catch (e) {
     const message = (e && e.message) || String(e);
+    logStep("ОШИБКА: " + message);
     setStatus("Ошибка: " + message, null, true);
     hintEl.textContent = "Попробуй другое качество или перезагрузи страницу с видео.";
     notify({ type: "merge-error", message });
@@ -387,6 +631,7 @@ async function handleJob(job) {
       Promise.resolve(ext.storage.local.remove(key)).catch(() => {});
     }
     if (!job) {
+      logStep("Задача не найдена: " + key);
       setStatus(
         "Нет задачи для загрузки. Открой видео и нажми на значок расширения.",
         null,
@@ -396,6 +641,7 @@ async function handleJob(job) {
     }
     await handleJob(job);
   } catch (e) {
+    logStep("ОШИБКА: " + ((e && e.message) || e));
     setStatus("Ошибка: " + ((e && e.message) || e), null, true);
   }
 })();

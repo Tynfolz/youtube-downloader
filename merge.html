@@ -57,6 +57,22 @@
         100% { margin-left: 100%; }
       }
       #hint { color: var(--muted); font-size: 12px; line-height: 1.4; }
+      #diag { color: var(--muted); font-size: 12px; }
+      #diag summary { cursor: pointer; user-select: none; }
+      #log {
+        margin-top: 6px;
+        max-height: 150px;
+        overflow: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        font-family: Consolas, "Courier New", monospace;
+        font-size: 11px;
+        line-height: 1.4;
+        color: #9a9aa6;
+        background: #1a1a1f;
+        border-radius: 8px;
+        padding: 8px;
+      }
     </style>
   </head>
   <body>
@@ -66,6 +82,10 @@
       <div id="status">Загружаю задачу…</div>
       <div class="bar"><div id="fill"></div></div>
       <div id="hint">Не закрывай эту вкладку, пока идёт загрузка.</div>
+      <details id="diag" open>
+        <summary>Журнал шагов</summary>
+        <pre id="log"></pre>
+      </details>
     </div>
     <script src="ffmpeg/ffmpeg.js"></script>
     <script src="merge.js"></script>
