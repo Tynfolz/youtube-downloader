@@ -19,12 +19,15 @@ async function startDownload(download, saveAs, tabId) {
         videoUrl: download.videoUrl,
         audioUrl: download.audioUrl,
         container: download.container,
+        videoSize: download.videoSize || null,
+        audioSize: download.audioSize || null,
       }
     : {
         ...base,
         direct: true,
         url: download.url,
         mime: download.mime || "",
+        size: download.size || null,
       };
 
   // У каждой задачи свой ключ, чтобы две вкладки загрузки не перезаписали друг друга.

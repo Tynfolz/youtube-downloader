@@ -120,15 +120,15 @@ async function diagTab(tab, url) {
     const [res] = await ext.scripting.executeScript({
       target: { tabId: tab.id },
       world: "MAIN",
-      args: [url],
-      func: async (u) => {
+      args: [url, withRangeParam(url, 0, 1023), withRangeParam(url, 0, 1048575)],
+      func: async (rawUrl, u1024, u1mb) => {
         const out = [];
         const tests = [
-          ["1024б", { Range: "bytes=0-1023" }],
-          ["1МБ", { Range: "bytes=0-1048575" }],
-          ["без Range", {}],
+          ["1024б", u1024, { Range: "bytes=0-1023" }],
+          ["1МБ", u1mb, { Range: "bytes=0-1048575" }],
+          ["без Range", rawUrl, {}],
         ];
-        for (const [name, headers] of tests) {
+        for (const [name, u, headers] of tests) {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 12000);
           try {
@@ -171,6 +171,42 @@ function expireInfo(url) {
   }
 }
 
+function urlInfo(url) {
+  try {
+    const u = new URL(url);
+    return {
+      range: u.searchParams.get("range"),
+      clen: parseInt(u.searchParams.get("clen"), 10) || null,
+    };
+  } catch (e) {
+    return { range: null, clen: null };
+  }
+}
+
+// googlevideo разрешает скачивать только тот диапазон, который записан в
+// параметре range самой ссылки (плеер кладёт туда range=0-…), и отвечает 403
+// на Range-заголовок за его пределами. Поэтому на каждый кусок подставляем
+// свой range=start-end — так же делает yt-dlp для фрагментов DASH.
+function withRangeParam(url, start, end) {
+  const r = "range=" + start + "-" + end;
+  const hashAt = url.indexOf("#");
+  const hash = hashAt === -1 ? "" : url.slice(hashAt);
+  const base = hashAt === -1 ? url : url.slice(0, hashAt);
+  if (/([?&])range=[^&]*/.test(base)) {
+    return base.replace(/([?&])range=[^&]*/, "$1" + r) + hash;
+  }
+  return base + (base.includes("?") ? "&" : "?") + r + hash;
+}
+
+function isGooglevideo(url) {
+  try {
+    const h = new URL(url).hostname.toLowerCase();
+    return h === "googlevideo.com" || h.endsWith(".googlevideo.com");
+  } catch (e) {
+    return false;
+  }
+}
+
 // --- Скачивание через контекст вкладки YouTube ---
 // googlevideo отдаёт потоки только запросам со страницы youtube.com
 // и с заголовком Range, поэтому качаем через executeScript на вкладке.
@@ -206,33 +242,54 @@ function b64ToU8(b64) {
   return out;
 }
 
-async function fetchBytesViaTab(url, label) {
+async function fetchBytesViaTab(url, label, knownSize) {
   const tab = await getYoutubeTab();
   if (!tab) throw new Error("нет открытой вкладки YouTube");
   logStep(
     "Вкладка YouTube: id=" + tab.id + ", " + (tab.url || "url неизвестен")
   );
 
+  const ui = urlInfo(url);
+  if (ui.range) {
+    logStep(
+      label +
+        ": в ссылке range=" +
+        ui.range +
+        " → подставляю range под каждый кусок"
+    );
+  } else {
+    logStep(label + ": в ссылке нет параметра range");
+  }
+
   // googlevideo режет большие диапазоны (8 МБ → 403), поэтому подбираем
   // размер куска: при 403/413/416 уменьшаем его вдвое.
   let chunk = 4 * 1024 * 1024;
   const MIN_CHUNK = 262144;
   let off = 0;
-  let total = null;
+  let total =
+    (typeof knownSize === "number" && knownSize > 0 ? knownSize : null) ||
+    ui.clen ||
+    null;
   let out = null;
   const parts = [];
+  if (total) {
+    out = new Uint8Array(total);
+    logStep(label + ": ожидаемый размер " + fmtBytes(total));
+  }
   let lastLogged = 0;
 
   while (true) {
     const end = total !== null ? Math.min(off + chunk, total) - 1 : off + chunk - 1;
+    if (end < off) break;
     const requested = end - off + 1;
+    const reqUrl = withRangeParam(url, off, end);
     let res;
     try {
       [res] = await withTimeout(
         ext.scripting.executeScript({
           target: { tabId: tab.id },
           world: "MAIN",
-          args: [url, off, end],
+          args: [reqUrl, off, end],
           func: async (u, start, stop) => {
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 40000);
@@ -284,6 +341,10 @@ async function fetchBytesViaTab(url, label) {
       };
     }
 
+    const effectiveTotal =
+      info && typeof info.total === "number" && info.total > 0
+        ? info.total
+        : total;
     const desc = info
       ? info.error
         ? info.error
@@ -292,9 +353,7 @@ async function fetchBytesViaTab(url, label) {
           ", " +
           fmtBytes(Math.floor(((info.b64 || "").length * 3) / 4)) +
           ", размер " +
-          (typeof info.total === "number" && info.total > 0
-            ? fmtBytes(info.total)
-            : "неизвестен")
+          (effectiveTotal ? fmtBytes(effectiveTotal) : "неизвестен")
       : "нет ответа";
     logStep(
       label +
@@ -307,8 +366,8 @@ async function fetchBytesViaTab(url, label) {
     );
 
     if (info && info.error) {
-      const http416AtEnd =
-        /^HTTP 416/.test(info.error) && off > 0 && total === null;
+      // 416 при начале куска не с нуля = файл закончился раньше.
+      const http416AtEnd = /^HTTP 416/.test(info.error) && off > 0;
       if (http416AtEnd) break;
       if (/^HTTP (403|413|416)/.test(info.error) && chunk > MIN_CHUNK) {
         chunk = Math.floor(chunk / 2);
@@ -381,13 +440,14 @@ async function fetchBytesViaTab(url, label) {
 
     if (part.length === 0) break;
     if (info.status === 200) break; // сервер отдал файл целиком
+    if (part.length > requested) break; // пришло больше, чем просили
     if (total !== null) {
       if (off >= total) break;
+      // Кусок короче запрошенного при известном размере: либо файл кончился
+      // раньше, либо сервер режет ответ — идём дальше со следующего байта
+      // (в конце придёт 416 или пустой кусок).
     } else if (part.length < requested) {
       // Короткий кусок = конец файла (Content-Range недоступен).
-      total = off;
-      break;
-    } else if (part.length > requested) {
       total = off;
       break;
     }
@@ -408,39 +468,44 @@ async function fetchBytesViaTab(url, label) {
   return buf;
 }
 
-async function fetchBytes(url, label) {
+async function fetchBytes(url, label, knownSize) {
   let why = "";
-  try {
-    const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), 30000);
+  if (!isGooglevideo(url)) {
     try {
-      const res = await fetch(url, { credentials: "include", signal: ctrl.signal });
-      if (res.ok) {
-        const data = new Uint8Array(await res.arrayBuffer());
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => ctrl.abort(), 15000);
+      try {
+        const res = await fetch(url, { credentials: "include", signal: ctrl.signal });
+        if (res.ok) {
+          const data = new Uint8Array(await res.arrayBuffer());
+          clearTimeout(timer);
+          logStep("Прямой fetch: HTTP " + res.status + ", " + fmtBytes(data.length));
+          return data;
+        }
+        why = "HTTP " + res.status;
+      } finally {
         clearTimeout(timer);
-        logStep("Прямой fetch: HTTP " + res.status + ", " + fmtBytes(data.length));
-        return data;
       }
-      why = "HTTP " + res.status;
-    } finally {
-      clearTimeout(timer);
+    } catch (e) {
+      why =
+        e && e.name === "AbortError"
+          ? "таймаут 15 с"
+          : "ошибка " + ((e && e.message) || e);
     }
-  } catch (e) {
-    why =
-      e && e.name === "AbortError"
-        ? "таймаут 30 с"
-        : "ошибка " + ((e && e.message) || e);
+    logStep("Прямой fetch: " + why + " → качаю через вкладку YouTube");
+  } else {
+    // Из расширения googlevideo либо отвечает 403, либо запрос висит до
+    // таймаута, поэтому сразу идём через вкладку YouTube.
+    logStep(label + ": качаю через вкладку YouTube (googlevideo)");
   }
-  logStep("Прямой fetch: " + why + " → качаю через вкладку YouTube");
   try {
-    return await fetchBytesViaTab(url, label);
+    return await fetchBytesViaTab(url, label, knownSize);
   } catch (e) {
     throw new Error(
       "Поток не скачался: " +
-        why +
-        " (вкладка: " +
+        (why ? why + "; " : "") +
+        "вкладка: " +
         ((e && e.message) || e) +
-        ")" +
         expireInfo(url)
     );
   }
@@ -511,7 +576,7 @@ async function handleJob(job) {
     if (!isMerge) {
       notify({ type: "merge-status", status: "downloading" });
       setStatus("Скачиваю поток…", null);
-      const buf = await fetchBytes(job.url, "Скачиваю поток");
+      const buf = await fetchBytes(job.url, "Скачиваю поток", job.size);
       const name = job.filename || "video";
       const type =
         job.mime ||
@@ -542,10 +607,10 @@ async function handleJob(job) {
     const aName = "input_a." + (isWebm ? "webm" : "m4a");
     const outName = "output." + (isWebm ? "webm" : "mp4");
 
-    const vBuf = await fetchBytes(job.videoUrl, "Скачиваю видео");
+    const vBuf = await fetchBytes(job.videoUrl, "Скачиваю видео", job.videoSize);
     logStep("Видео скачано: " + fmtBytes(vBuf.length));
     setStatus("Скачиваю звуковую дорожку…", null);
-    const aBuf = await fetchBytes(job.audioUrl, "Скачиваю звук");
+    const aBuf = await fetchBytes(job.audioUrl, "Скачиваю звук", job.audioSize);
     logStep("Звук скачан: " + fmtBytes(aBuf.length));
 
     setStatus("Загружаю ffmpeg (при первом запуске — пара секунд)…", null);

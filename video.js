@@ -50,6 +50,7 @@
       height: f.height || null,
       label: qualityLabel(f),
       bitrate: f.bitrate || 0,
+      contentLength: parseInt(f.contentLength, 10) || null,
     };
   }
 
@@ -489,6 +490,7 @@
             url: v.url,
             filename: filenameFor(info, label, v.container),
             mime: v.mime,
+            size: v.contentLength,
           },
         });
       } else {
@@ -505,6 +507,8 @@
               audioUrl: a.url,
               container: v.container,
               filename: filenameFor(info, label, v.container),
+              videoSize: v.contentLength,
+              audioSize: a.contentLength,
             },
           });
         } else {
@@ -516,6 +520,7 @@
               url: v.url,
               filename: filenameFor(info, label, v.container),
               mime: v.mime,
+              size: v.contentLength,
             },
           });
         }
@@ -539,6 +544,8 @@
             audioUrl: a.url,
             container: bestVideo.container,
             filename: filenameFor(info, label || "", bestVideo.container),
+            videoSize: bestVideo.contentLength,
+            audioSize: a.contentLength,
           },
         });
       } else {
@@ -550,6 +557,7 @@
             url: bestVideo.url,
             filename: filenameFor(info, label, bestVideo.container),
             mime: bestVideo.mime,
+            size: bestVideo.contentLength,
           },
         });
       }
@@ -573,6 +581,7 @@
           url: bestAudio.url,
           filename: sanitizeFilename(info.title) + " [audio]." + audioExt,
           mime: bestAudio.mime,
+          size: bestAudio.contentLength,
         },
       });
     }
