@@ -101,28 +101,17 @@
 
   const INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
-  // Разные клиенты InnerTube. Порядок — как в yt-dlp: первыми идут клиенты,
-  // которым googlevideo отдаёт потоки без PO-токена (tv_samsung, ios_producer,
-  // visionos), затем android_vr/ios/tv/web как запасные источники ссылок.
-  // noCookies: yt-dlp не отправляет cookies клиентам без SUPPORTS_COOKIES.
+  // Разные клиенты InnerTube (конфигурация — как в yt-dlp).
+  // trusted: клиенты без JS-плеера и PO-токена — их ссылки на googlevideo
+  // работают сразу (ios_producer, visionos). У остальных (tv_samsung, web и т. д.)
+  // в ссылках есть параметр n, который надо расшифровывать JS-плеером, и/или
+  // требуется PO-токен: без этого googlevideo отвечает 403, поэтому они только
+  // запасные. noCookies: yt-dlp не отправляет cookies клиентам без SUPPORTS_COOKIES.
   const PLAYER_CLIENTS = [
     {
-      name: "TVHTML5_SAMSUNG",
-      client: {
-        clientName: "TVHTML5",
-        clientVersion: "5.20260707",
-        deviceMake: "Samsung",
-        deviceModel: "UKS9800",
-        userAgent:
-          "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
-        osName: "Tizen",
-        osVersion: "2.4.0",
-        hl: "ru",
-        gl: "RU",
-      },
-    },
-    {
       name: "IOS_PRODUCER",
+      clientId: 92,
+      trusted: true,
       noCookies: true,
       client: {
         clientName: "IOS_PRODUCER",
@@ -139,6 +128,8 @@
     },
     {
       name: "VISIONOS",
+      clientId: 101,
+      trusted: true,
       noCookies: true,
       client: {
         clientName: "VISIONOS",
@@ -154,7 +145,24 @@
       },
     },
     {
+      name: "TVHTML5_SAMSUNG",
+      clientId: 7,
+      client: {
+        clientName: "TVHTML5",
+        clientVersion: "5.20260707",
+        deviceMake: "Samsung",
+        deviceModel: "UKS9800",
+        userAgent:
+          "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+        osName: "Tizen",
+        osVersion: "2.4.0",
+        hl: "ru",
+        gl: "RU",
+      },
+    },
+    {
       name: "ANDROID_VR",
+      clientId: 28,
       noCookies: true,
       client: {
         clientName: "ANDROID_VR",
@@ -172,6 +180,7 @@
     },
     {
       name: "IOS",
+      clientId: 5,
       noCookies: true,
       client: {
         clientName: "IOS",
@@ -187,6 +196,7 @@
     },
     {
       name: "TVHTML5",
+      clientId: 7,
       client: {
         clientName: "TVHTML5",
         clientVersion: "7.20260707.07.00",
@@ -198,6 +208,7 @@
     },
     {
       name: "WEB",
+      clientId: 1,
       client: {
         clientName: "WEB",
         clientVersion: "2.20260708.00.00",
@@ -220,14 +231,25 @@
     return clientLog;
   }
 
+  // Заголовки, как у yt-dlp: без X-YouTube-Client-Name/Version и
+  // X-Goog-Visitor-Id InnerTube может не принять не-WEB клиента.
+  function apiHeaders(c, client, visitorData) {
+    const h = { "Content-Type": "application/json" };
+    if (c && c.clientId) h["X-YouTube-Client-Name"] = String(c.clientId);
+    const ver = client && client.clientVersion;
+    if (ver) h["X-YouTube-Client-Version"] = String(ver);
+    if (visitorData) h["X-Goog-Visitor-Id"] = visitorData;
+    return h;
+  }
+
   async function postPlayer(videoId, c, withKey) {
     const url =
       "https://www.youtube.com/youtubei/v1/player" +
       (withKey ? "?key=" + INNERTUBE_KEY : "");
     return fetch(url, {
       method: "POST",
-      credentials: "include",
-      headers: { "Content-Type": "application/json" },
+      credentials: c.noCookies ? "omit" : "include",
+      headers: apiHeaders(c, c.client, ""),
       body: JSON.stringify({
         context: { client: c.client },
         videoId,
@@ -273,15 +295,26 @@
     }
   }
 
-  // Пробуем всех клиентов и возвращаем ответ с самым высоким доступным качеством.
+  // Пробуем всех клиентов: предпочитаем trusted-клиентов (ios_producer,
+  // visionos — ссылки работают без JS-плеера и PO-токена), из них — с самым
+  // высоким качеством; иначе — самый высокий из остальных.
   async function fetchInfoFromClients(videoId) {
     clientLog = [];
     let best = null;
+    let bestTrusted = false;
     for (const c of PLAYER_CLIENTS) {
       const info = await fetchFromClient(videoId, c);
       if (!info) continue;
-      if (!best || maxHeight(info) > maxHeight(best)) best = info;
-      if (maxHeight(best) >= 2160) break;
+      const t = !!c.trusted;
+      if (
+        !best ||
+        (t && !bestTrusted) ||
+        (t === bestTrusted && maxHeight(info) > maxHeight(best))
+      ) {
+        best = info;
+        bestTrusted = t;
+      }
+      if (bestTrusted && maxHeight(best) >= 2160) break;
     }
     return best;
   }
@@ -329,12 +362,11 @@
   // от имени разных клиентов с origin youtube.com (из расширения Ютуб даёт 403).
   async function tabProbe(videoId, clients, fallbackKey) {
     const log = [];
-    let best = null;
-    let bestName = null;
-    let bestH = -1;
+    const byName = {}; // имя источника -> { name, pr, h, usable, trusted }
     const candidates = [];
+    const TRUSTED = { IOS_PRODUCER: 2, VISIONOS: 1 };
 
-    function consider(name, pr) {
+    function consider(name, pr, via, trusted) {
       const sd = (pr && pr.streamingData) || {};
       const fmts = [].concat(sd.formats || [], sd.adaptiveFormats || []);
       let h = 0;
@@ -359,23 +391,48 @@
         }
       }
       log.push(
-        name + ": " + fmts.length + " пот., " + usable + " с url" + (h ? ", до " + h + "p" : "")
+        name +
+          (via ? " (" + via + ")" : "") +
+          ": " +
+          fmts.length +
+          " пот., " +
+          usable +
+          " с url" +
+          (h ? ", до " + h + "p" : "")
       );
       if (usableFormats.length) {
         candidates.push({ name, formats: usableFormats });
-      }
-      // При равном качестве остаётся ответ самого плеера страницы: его
-      // ссылки уже привязаны к текущей сессии и работают из вкладки.
-      if (usable && h > bestH) {
-        bestH = h;
-        best = pr;
-        bestName = name;
+        byName[name] = { name, pr, h, usable, trusted: !!trusted };
       }
     }
 
     // Возвращаем строкой: так результат точно переносится между мирами
     // в Chrome и Firefox (structured clone / JSON).
     function pack() {
+      let best = null;
+      let bestName = null;
+      // Основной источник — клиент без JS-плеера и PO-токена (ios_producer,
+      // visionos): его ссылки на googlevideo работают сразу, без расшифровки n.
+      // Ссылки WEB-плеера и tv_samsung без неё обычно отдают 403.
+      const trusted = Object.values(byName).filter((x) => x.trusted && x.usable > 0);
+      if (trusted.length) {
+        trusted.sort(
+          (a, b) => b.h - a.h || (TRUSTED[b.name] || 0) - (TRUSTED[a.name] || 0)
+        );
+        best = trusted[0].pr;
+        bestName = trusted[0].name;
+      } else {
+        // Иначе — как раньше: максимальная высота, при равенстве — ответ плеера.
+        let bestH = -1;
+        for (const x of Object.values(byName)) {
+          if (!x.usable) continue;
+          if (x.h > bestH) {
+            bestH = x.h;
+            best = x.pr;
+            bestName = x.name;
+          }
+        }
+      }
       let bestJson = null;
       let altJson = null;
       if (best) {
@@ -386,13 +443,16 @@
         }
       }
       // Ссылки, которые плеер уже сам запрашивал (видны в Resource Timing):
-      // в них могут быть pot и другие актуальные параметры.
+      // в них может быть pot/расшифрованный n. Свои запросы расширения
+      // (window.__ytdlOwnUrls) пропускаем — они заведомо не сработали.
       const played = [];
       try {
+        const own = window.__ytdlOwnUrls;
         for (const e of performance.getEntriesByType("resource")) {
           const u = e.name || "";
           if (!/^https:\/\/[^/]*googlevideo\.com\/videoplayback/.test(u)) continue;
           if (/[?&]sabr=1/.test(u)) continue;
+          if (own && typeof own.has === "function" && own.has(u)) continue;
           let itag = 0;
           try {
             itag = parseInt(new URL(u).searchParams.get("itag"), 10) || 0;
@@ -416,7 +476,7 @@
       const mp = document.getElementById("movie_player");
       const pr =
         mp && typeof mp.getPlayerResponse === "function" ? mp.getPlayerResponse() : null;
-      if (pr) consider("плеер", pr);
+      if (pr) consider("плеер", pr, "", false);
     } catch (e) {
       log.push("плеер: " + ((e && e.message) || e));
     }
@@ -425,6 +485,40 @@
     const key = cfg.INNERTUBE_API_KEY || fallbackKey;
     const baseClient = (cfg.INNERTUBE_CONTEXT && cfg.INNERTUBE_CONTEXT.client) || {};
     const visitorData = baseClient.visitorData || cfg.VISITOR_DATA || "";
+
+    async function askPlayer(videoId2, c, client, cred) {
+      const headers = { "Content-Type": "application/json" };
+      if (c.clientId) headers["X-YouTube-Client-Name"] = String(c.clientId);
+      if (client.clientVersion) {
+        headers["X-YouTube-Client-Version"] = String(client.clientVersion);
+      }
+      if (visitorData) headers["X-Goog-Visitor-Id"] = visitorData;
+      const r = await fetch(
+        "/youtubei/v1/player?key=" + encodeURIComponent(key) + "&prettyPrint=false",
+        {
+          method: "POST",
+          credentials: cred,
+          headers: headers,
+          body: JSON.stringify({
+            context: { client: client },
+            videoId: videoId2,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          }),
+        }
+      );
+      if (!r.ok) return { err: "HTTP " + r.status };
+      const j = await r.json();
+      if (!j || !j.streamingData) {
+        const ps = j && j.playabilityStatus;
+        return {
+          err:
+            (ps && (ps.status + (ps.reason ? " " + ps.reason : ""))) ||
+            "нет streamingData",
+        };
+      }
+      return { j };
+    }
 
     // Запрашиваем всех клиентов (параллельно), чтобы собрать запасные ссылки
     // на каждый поток: если ссылка одного клиента отдаёт 403, сработает другой.
@@ -439,32 +533,22 @@
               client = Object.assign({}, c.client);
               if (visitorData) client.visitorData = visitorData;
             }
-            const r = await fetch(
-              "/youtubei/v1/player?key=" + encodeURIComponent(key) + "&prettyPrint=false",
-              {
-                method: "POST",
-                credentials: c.noCookies ? "omit" : "include",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  context: { client: client },
-                  videoId: videoId,
-                  contentCheckOk: true,
-                  racyCheckOk: true,
-                }),
+            const firstCred = c.noCookies ? "omit" : "include";
+            let res = await askPlayer(videoId, c, client, firstCred);
+            let via = "";
+            // Без cookies клиенты visionos/ios_producer иногда упираются в
+            // «подтвердите, что вы не робот» (особенно с VPN) — пробуем с ними.
+            if (res.err && c.noCookies) {
+              const second = await askPlayer(videoId, c, client, "include");
+              if (!second.err) {
+                res = second;
+                via = "с cookies";
+              } else if (second.err !== res.err) {
+                res = { err: res.err + "; с cookies: " + second.err };
               }
-            );
-            if (!r.ok) return { name: c.name, err: "HTTP " + r.status };
-            const j = await r.json();
-            if (!j || !j.streamingData) {
-              const ps = j && j.playabilityStatus;
-              return {
-                name: c.name,
-                err:
-                  (ps && (ps.status + (ps.reason ? " " + ps.reason : ""))) ||
-                  "нет streamingData",
-              };
             }
-            return { name: c.name, j };
+            if (res.err) return { name: c.name, err: res.err };
+            return { name: c.name, j: res.j, via, trusted: !!c.trusted };
           } catch (e) {
             return { name: c.name, err: (e && e.message) || String(e) };
           }
@@ -475,7 +559,7 @@
           log.push(r.name + ": " + r.err);
           continue;
         }
-        consider(r.name, r.j);
+        consider(r.name, r.j, r.via, r.trusted);
       }
     }
     return pack();
@@ -558,8 +642,14 @@
         log.push("вкладка: " + ((e && e.message) || e));
       }
     }
-    if (pageInfo) pageInfo.altFormats = altFormats;
-    if (pageInfo && maxHeight(pageInfo) >= 1080) {
+    const TRUSTED_SOURCES = ["IOS_PRODUCER", "VISIONOS"];
+    if (pageInfo) {
+      pageInfo.altFormats = altFormats;
+      pageInfo.trusted = TRUSTED_SOURCES.indexOf(pageInfo.source) !== -1;
+    }
+    // Если ответ уже от trusted-клиента, он полный и рабочий — запасной
+    // запрос из расширения (обычно 403) не нужен.
+    if (pageInfo && (pageInfo.trusted || maxHeight(pageInfo) >= 1080)) {
       pageInfo.debug = log.join(" | ");
       return pageInfo;
     }
@@ -774,6 +864,10 @@
       });
     }
 
+    const probe = info.debug || "";
+    if (probe) {
+      for (const c of choices) c.download.probe = probe;
+    }
     return choices;
   }
 
@@ -831,5 +925,8 @@
     buildChoices,
     sanitizeFilename,
     formatDuration,
+    // для тестов:
+    tabProbe,
+    PLAYER_CLIENTS,
   };
 })();

@@ -81,6 +81,8 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
       url: "https://x/18",
       filename: "Видео [360p].mp4",
       mime: 'video/mp4; codecs="avc1"',
+      source: "IOS_PRODUCER",
+      probe: "плеер: 2 пот. | IOS_PRODUCER: 3 пот., 3 с url, до 1080p",
     },
     saveAs: true,
     tabId: 5,
@@ -97,6 +99,11 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
   assert.strictEqual(directJob.filename, "Видео [360p].mp4");
   assert.strictEqual(directJob.saveAs, true);
   assert.strictEqual(directJob.tabId, 5);
+  assert.strictEqual(directJob.source, "IOS_PRODUCER");
+  assert.strictEqual(
+    directJob.probe,
+    "плеер: 2 пот. | IOS_PRODUCER: 3 пот., 3 с url, до 1080p"
+  );
 
   // Склейка.
   onMessageListener({

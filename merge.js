@@ -128,6 +128,10 @@ async function diagTab(tab, url) {
           ["1МБ", u1mb, { Range: "bytes=0-1048575" }],
           ["без Range", rawUrl, {}],
         ];
+        try {
+          const own = (window.__ytdlOwnUrls = window.__ytdlOwnUrls || new Set());
+          for (const t of tests) own.add(t[1]);
+        } catch (e) {}
         for (const [name, u, headers] of tests) {
           const ctrl = new AbortController();
           const timer = setTimeout(() => ctrl.abort(), 12000);
@@ -298,6 +302,10 @@ async function fetchBytesViaTab(url, label, knownSize, withDiag) {
           world: "MAIN",
           args: [reqUrl, off, end],
           func: async (u, start, stop) => {
+            // Помечаем свои запросы, чтобы проба не принимала их за потоки плеера.
+            try {
+              (window.__ytdlOwnUrls = window.__ytdlOwnUrls || new Set()).add(u);
+            } catch (e) {}
             const ctrl = new AbortController();
             const timer = setTimeout(() => ctrl.abort(), 40000);
             try {
@@ -634,6 +642,9 @@ async function handleJob(job) {
         ", источник: " +
         (job.source || "?")
     );
+    if (job.probe) {
+      logStep("Проба: " + job.probe);
+    }
 
     if (!isMerge) {
       notify({ type: "merge-status", status: "downloading" });

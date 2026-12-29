@@ -12,6 +12,7 @@ async function startDownload(download, saveAs, tabId) {
     saveAs: !!saveAs,
     tabId: tabId != null ? tabId : null,
     source: download.source || "",
+    probe: download.probe || "",
   };
   const job = download.merge
     ? {

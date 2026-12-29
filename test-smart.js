@@ -135,6 +135,11 @@ require("./video.js");
   assert.strictEqual(choices[0].id, "merge-best");
   assert.strictEqual(choices[0].download.merge, true);
   assert.strictEqual(choices[0].download.filename, "Умная проба [1080p].mp4");
+  assert.strictEqual(
+    choices[0].download.probe,
+    "плеер: 2 пот., 2 с url, до 1080p",
+    "лог пробы клиентов должен попадать в задачу"
+  );
   const audio = choices.find((c) => c.id === "audio");
   assert.ok(audio && audio.download.mime.startsWith("audio/mp4"));
   assert.deepStrictEqual(audio.download.alts, [], "без запасных ссылок alts пуст");
@@ -171,6 +176,168 @@ require("./video.js");
     ["https://x/a140-played", "https://x/a140-player"]
   );
   console.log("Запасные ссылки (alts, played): OK");
+
+  // Третий сценарий: сама проба страницы (tabProbe). Основным берётся
+  // trusted-клиент (ios_producer) даже при равном с плеером качестве; ссылки
+  // из остальных ответов и запросов плеера — запасные. Свои запросы
+  // расширения (__ytdlOwnUrls) и sabr в «потоки плеера» не попадают.
+  const h264 = 'video/mp4; codecs="avc1"';
+  const aac = 'audio/mp4; codecs="mp4a.40.2"';
+  const mk = (itag, url, mime, extra) => Object.assign({ itag, url, mimeType: mime }, extra || {});
+  const playerPr = {
+    videoDetails: { videoId: "PROBE01", title: "t", lengthSeconds: "60" },
+    streamingData: {
+      formats: [
+        mk(18, "https://x/web-18?c=WEB&n=abc", 'video/mp4; codecs="avc1, mp4a"', {
+          height: 360, audioQuality: "AUDIO_QUALITY_MEDIUM",
+        }),
+      ],
+      adaptiveFormats: [
+        mk(137, "https://x/web-137?c=WEB&n=abc", h264, { height: 1080, quality: "hd1080" }),
+        mk(140, "https://x/web-140?c=WEB&n=abc", aac, { audioQuality: "AUDIO_QUALITY_MEDIUM" }),
+      ],
+    },
+  };
+  const iosPr = {
+    videoDetails: { videoId: "PROBE01", title: "t", lengthSeconds: "60" },
+    streamingData: {
+      formats: [],
+      adaptiveFormats: [
+        mk(137, "https://x/ios-137?c=IOS_PRODUCER", h264, { height: 1080, quality: "hd1080" }),
+        mk(136, "https://x/ios-136?c=IOS_PRODUCER", h264, { height: 720, quality: "hd720" }),
+        mk(140, "https://x/ios-140?c=IOS_PRODUCER", aac, { audioQuality: "AUDIO_QUALITY_MEDIUM" }),
+      ],
+    },
+  };
+  const visPr = {
+    videoDetails: { videoId: "PROBE01", title: "t", lengthSeconds: "60" },
+    streamingData: {
+      formats: [],
+      adaptiveFormats: [
+        mk(137, "https://x/vis-137?c=VISIONOS", h264, { height: 1080, quality: "hd1080" }),
+        mk(140, "https://x/vis-140?c=VISIONOS", aac, { audioQuality: "AUDIO_QUALITY_MEDIUM" }),
+      ],
+    },
+  };
+  const samsungPr = {
+    videoDetails: { videoId: "PROBE01", title: "t", lengthSeconds: "60" },
+    streamingData: {
+      formats: [
+        mk(18, "https://x/sam-18?c=TVHTML5", 'video/mp4; codecs="avc1, mp4a"', {
+          height: 360, audioQuality: "AUDIO_QUALITY_MEDIUM",
+        }),
+      ],
+      adaptiveFormats: [],
+    },
+  };
+  globalThis.window = {
+    ytcfg: {
+      data_: {
+        INNERTUBE_API_KEY: "KEY",
+        INNERTUBE_CONTEXT: { client: { clientName: "WEB", visitorData: "VD" } },
+        VISITOR_DATA: "VD",
+      },
+    },
+    __ytdlOwnUrls: new Set(["https://rr1---sn.googlevideo.com/videoplayback?itag=18&own=1"]),
+  };
+  globalThis.document = {
+    getElementById: (id) =>
+      id === "movie_player" ? { getPlayerResponse: () => playerPr } : null,
+  };
+  globalThis.performance = {
+    getEntriesByType: () => [
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&own=1" },
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB" },
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&sabr=1" },
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=WEB" },
+    ],
+  };
+  const seen = [];
+  let failTrusted = false;
+  globalThis.fetch = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    const c = body.context.client;
+    seen.push({ client: c, headers: opts.headers, cred: opts.credentials });
+    let pr;
+    if (c.clientName === "IOS_PRODUCER") pr = failTrusted ? { playabilityStatus: { status: "LOGIN_REQUIRED", reason: "бот" } } : iosPr;
+    else if (c.clientName === "VISIONOS") pr = failTrusted ? { playabilityStatus: { status: "UNPLAYABLE", reason: "нет" } } : visPr;
+    else if (c.clientName === "TVHTML5" && c.deviceMake === "Samsung") pr = samsungPr;
+    else if (c.clientName === "WEB") pr = playerPr;
+    else pr = { playabilityStatus: { status: "UNPLAYABLE", reason: "тест" } };
+    return { ok: true, status: 200, json: async () => pr };
+  };
+
+  const out = await YTDL.tabProbe("PROBE01", YTDL.PLAYER_CLIENTS, "FALLBACK");
+  assert.strictEqual(out.bestName, "IOS_PRODUCER", "основным должен быть trusted-клиент");
+  const bestParsed = JSON.parse(out.bestJson);
+  assert.strictEqual(bestParsed.streamingData.formats.length, 0);
+  const iosReq = seen.find((s) => s.client.clientName === "IOS_PRODUCER");
+  assert.strictEqual(iosReq.cred, "omit");
+  assert.strictEqual(iosReq.headers["X-YouTube-Client-Name"], "92");
+  assert.strictEqual(iosReq.headers["X-YouTube-Client-Version"], "0.147.945");
+  assert.strictEqual(iosReq.headers["X-Goog-Visitor-Id"], "VD");
+  const samsungReq = seen.find((s) => s.client.clientName === "TVHTML5" && s.client.deviceMake === "Samsung");
+  assert.strictEqual(samsungReq.cred, "include");
+  assert.strictEqual(samsungReq.headers["X-YouTube-Client-Name"], "7");
+  assert.ok(out.log.some((l) => l.includes("ANDROID_VR: UNPLAYABLE тест")), "в логе должна быть причина отказа клиента");
+  assert.ok(out.log.some((l) => l.includes("IOS_PRODUCER: 3 пот., 3 с url, до 1080p")));
+  const altParsed = JSON.parse(out.altJson);
+  assert.deepStrictEqual(
+    altParsed.played.map((p) => p.url),
+    ["https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB", "https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=WEB"],
+    "свои запросы и sabr не считаются потоками плеера"
+  );
+
+  // Собираем варианты через getVideoInfoSmart-подобный путь не надо — проверим
+  // через buildChoices на info, собранном из bestJson + altJson (как в getVideoInfoSmart).
+  const info3 = YTDL.infoFromPlayerResponse(bestParsed);
+  info3.source = out.bestName;
+  const altFormats = [{ itag: 18, url: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB", isVideo: true, source: "плеер-поток" }];
+  for (const cand of altParsed.candidates) {
+    if (cand.name === out.bestName) continue;
+    const ai = YTDL.infoFromPlayerResponse({
+      videoDetails: { videoId: "PROBE01", title: "alt", lengthSeconds: null },
+      streamingData: { formats: cand.formats },
+    });
+    for (const f of ai.formats) { f.source = cand.name; altFormats.push(f); }
+  }
+  info3.altFormats = altFormats;
+  const ch3 = YTDL.buildChoices(info3);
+  assert.ok(!ch3.some((c) => c.id === "direct-18"), "у ios_producer нет готового 360p — и варианта direct-18 нет");
+  const best3 = ch3.find((c) => c.id === "merge-best");
+  assert.ok(best3, "должен быть вариант «Лучшее качество» (склейка)");
+  assert.strictEqual(best3.download.videoUrl, "https://x/ios-137?c=IOS_PRODUCER");
+  assert.strictEqual(best3.download.audioUrl, "https://x/ios-140?c=IOS_PRODUCER");
+  assert.ok(best3.download.videoAlts.some((a) => a.url === "https://x/vis-137?c=VISIONOS"));
+  assert.ok(best3.download.videoAlts.some((a) => a.url === "https://x/web-137?c=WEB&n=abc"));
+  assert.ok(!best3.download.videoAlts.some((a) => a.url === best3.download.videoUrl));
+  console.log("tabProbe: trusted-клиент основной, заголовки InnerTube, played без своих запросов: OK");
+
+  // Если trusted-клиенты не ответили — как раньше: плеер (при равенстве качества).
+  failTrusted = true;
+  const out2 = await YTDL.tabProbe("PROBE01", YTDL.PLAYER_CLIENTS, "FALLBACK");
+  assert.strictEqual(out2.bestName, "плеер");
+  assert.ok(out2.log.some((l) => l.includes("IOS_PRODUCER: LOGIN_REQUIRED бот")));
+  assert.ok(out2.log.some((l) => l.includes("VISIONOS: UNPLAYABLE нет")));
+  console.log("tabProbe: отказ trusted-клиентов → основной ответ плеера: OK");
+
+  // Без cookies trusted-клиент получил отказ — проба повторяет запрос с cookies.
+  const credsTried = [];
+  globalThis.fetch = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    const c = body.context.client;
+    if (c.clientName === "IOS_PRODUCER") {
+      credsTried.push(opts.credentials);
+      if (opts.credentials === "omit") return { ok: true, status: 200, json: async () => ({ playabilityStatus: { status: "LOGIN_REQUIRED" } }) };
+      return { ok: true, status: 200, json: async () => iosPr };
+    }
+    return { ok: true, status: 200, json: async () => ({ playabilityStatus: { status: "UNPLAYABLE", reason: "x" } }) };
+  };
+  const out3 = await YTDL.tabProbe("PROBE01", YTDL.PLAYER_CLIENTS, "FALLBACK");
+  assert.deepStrictEqual(credsTried, ["omit", "include"]);
+  assert.strictEqual(out3.bestName, "IOS_PRODUCER");
+  assert.ok(out3.log.some((l) => l.includes("IOS_PRODUCER (с cookies): 3 пот.")));
+  console.log("tabProbe: повтор trusted-клиента с cookies: OK");
   console.log("OK");
 })().catch((e) => {
   console.error("FAIL:", e.message);
