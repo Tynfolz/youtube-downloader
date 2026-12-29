@@ -761,10 +761,16 @@ async function handleJob(job) {
     notify({ type: "merge-done" });
     logStep("Готово");
   } catch (e) {
-    const message = (e && e.message) || String(e);
+    let message = (e && e.message) || String(e);
+    if (job && job.needLogin) {
+      message +=
+        " — YouTube требует вход в аккаунт (проверка «вы не бот»). Войди в YouTube в этом браузере или смени VPN-сервер, обнови страницу с видео и попробуй снова.";
+    }
     logStep("ОШИБКА: " + message);
     setStatus("Ошибка: " + message, null, true);
-    hintEl.textContent = "Попробуй другое качество или перезагрузи страницу с видео.";
+    hintEl.textContent = job && job.needLogin
+      ? "Войди в YouTube в этом браузере или смени VPN-сервер, обнови страницу и попробуй снова."
+      : "Попробуй другое качество или перезагрузи страницу с видео.";
     notify({ type: "merge-error", message });
   }
 }

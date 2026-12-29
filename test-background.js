@@ -83,6 +83,7 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
       mime: 'video/mp4; codecs="avc1"',
       source: "IOS_PRODUCER",
       probe: "плеер: 2 пот. | IOS_PRODUCER: 3 пот., 3 с url, до 1080p",
+      needLogin: true,
     },
     saveAs: true,
     tabId: 5,
@@ -104,6 +105,7 @@ const tick = () => new Promise((r) => setTimeout(r, 10));
     directJob.probe,
     "плеер: 2 пот. | IOS_PRODUCER: 3 пот., 3 с url, до 1080p"
   );
+  assert.strictEqual(directJob.needLogin, true);
 
   // Склейка.
   onMessageListener({

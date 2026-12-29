@@ -74,11 +74,36 @@ const samsungResponse = {
   },
 };
 
+const needLoginWebPr = {
+  videoDetails: { videoId: "SMART03", title: "Нужен вход", lengthSeconds: "30" },
+  streamingData: {
+    formats: [v360("https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB&n=ORIG")],
+    adaptiveFormats: [],
+  },
+};
+
 globalThis.browser = {
   scripting: {
     async executeScript(details) {
       calls.push(details);
       const videoId = details.args && details.args[0];
+      if (videoId === "SMART03") {
+        return [
+          {
+            frameId: 0,
+            result: {
+              bestJson: JSON.stringify(needLoginWebPr),
+              bestName: "плеер",
+              altJson: JSON.stringify({ bestName: "плеер", candidates: [], played: [] }),
+              log: [
+                "плеер: 1 пот., 1 с url, до 360p",
+                "IOS_PRODUCER: LOGIN_REQUIRED Войдите в аккаунт, чтобы подтвердить, что вы не бот",
+                "VISIONOS: LOGIN_REQUIRED Войдите в аккаунт, чтобы подтвердить, что вы не бот",
+              ],
+            },
+          },
+        ];
+      }
       if (videoId === "SMART02") {
         return [
           {
@@ -338,6 +363,100 @@ require("./video.js");
   assert.strictEqual(out3.bestName, "IOS_PRODUCER");
   assert.ok(out3.log.some((l) => l.includes("IOS_PRODUCER (с cookies): 3 пот.")));
   console.log("tabProbe: повтор trusted-клиента с cookies: OK");
+
+  // Четвёртый сценарий: все клиенты получили LOGIN_REQUIRED, у плеера только
+  // 360p WEB-ссылка без pot. Из запросов плеера (SABR) достаём pot и n:
+  // pot подставляем в ссылку WEB (n не трогаем), а вариант с n плеера кладём
+  // в запасные. SABR-ссылки не попадают в «потоки плеера».
+  const webOnly = {
+    videoDetails: { videoId: "POT01", title: "Пот", lengthSeconds: "60" },
+    streamingData: {
+      formats: [v360("https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB&n=ORIG")],
+      adaptiveFormats: [],
+    },
+  };
+  globalThis.document = {
+    getElementById: (id) =>
+      id === "movie_player" ? { getPlayerResponse: () => webOnly } : null,
+  };
+  globalThis.window = {
+    ytcfg: {
+      data_: {
+        INNERTUBE_API_KEY: "KEY",
+        INNERTUBE_CONTEXT: { client: { clientName: "WEB", clientVersion: "2.0", visitorData: "VD" } },
+        VISITOR_DATA: "VD",
+      },
+    },
+    __ytdlOwnUrls: new Set([
+      "https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB&own=1",
+    ]),
+  };
+  globalThis.performance = {
+    getEntriesByType: () => [
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=18&c=WEB&own=1" },
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=137&c=WEB&sabr=1&pot=POT42&n=DECODED137" },
+      { name: "https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=WEB" },
+    ],
+  };
+  let fetchAfterProbe = 0;
+  globalThis.fetch = async () => {
+    fetchAfterProbe++;
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        playabilityStatus: {
+          status: "LOGIN_REQUIRED",
+          reason: "Войдите в аккаунт, чтобы подтвердить, что вы не бот",
+        },
+      }),
+    };
+  };
+  const out4 = await YTDL.tabProbe("POT01", YTDL.PLAYER_CLIENTS, "FALLBACK");
+  assert.strictEqual(out4.bestName, "плеер");
+  const best4 = JSON.parse(out4.bestJson);
+  const u4 = new URL(best4.streamingData.formats[0].url);
+  assert.strictEqual(u4.searchParams.get("pot"), "POT42", "pot из запросов плеера подставляется в ссылку WEB");
+  assert.strictEqual(u4.searchParams.get("n"), "ORIG", "чужой n в основной ссылке не меняется");
+  const alts4 = JSON.parse(out4.altJson);
+  assert.deepStrictEqual(
+    alts4.played.map((p) => p.url),
+    ["https://rr1---sn.googlevideo.com/videoplayback?itag=140&c=WEB"],
+    "sabr-потоки не попадают в played"
+  );
+  const extra4 = alts4.candidates.find((c) => c.name === "плеер (n плеера)");
+  assert.ok(extra4, "должен быть экспериментальный вариант с n плеера");
+  const u4e = new URL(extra4.formats[0].url);
+  assert.strictEqual(u4e.searchParams.get("pot"), "POT42");
+  assert.strictEqual(u4e.searchParams.get("n"), "DECODED137");
+  assert.ok(
+    out4.log.some((l) => l.includes("потоки плеера: 2 (sabr 1, с pot 1, с n 1)")),
+    "лог потоков плеера: " + out4.log.join(" | ")
+  );
+  assert.ok(out4.log.some((l) => l.includes("потоки плеера: pot для WEB")));
+  assert.ok(out4.log.some((l) => l.includes("IOS_PRODUCER: LOGIN_REQUIRED Войдите")));
+  console.log("tabProbe: pot/n из запросов плеера (SABR) подставляются в ссылки: OK");
+
+  // Пятый сценарий: needLogin доходит до вариантов, а запрос из расширения
+  // не делается, раз проба со страницы уже дала ответ.
+  const fetchesBefore5 = fetchAfterProbe;
+  const info5 = await YTDL.getVideoInfoSmart(
+    { id: 47 },
+    "https://www.youtube.com/watch?v=SMART03"
+  );
+  assert.strictEqual(info5.source, "плеер");
+  assert.strictEqual(info5.needLogin, true);
+  assert.strictEqual(YTDL.maxHeight(info5), 360);
+  assert.ok(info5.debug.includes("LOGIN_REQUIRED"));
+  assert.strictEqual(fetchAfterProbe, fetchesBefore5, "запрос из расширения при ответе со страницы не нужен");
+  const ch5 = YTDL.buildChoices(info5);
+  const direct5 = ch5.find((c) => c.id === "direct-18");
+  assert.ok(direct5, "должен быть вариант direct-18");
+  for (const c of ch5) {
+    assert.strictEqual(c.download.needLogin, true, "needLogin у варианта " + c.id);
+    assert.ok(c.download.probe.includes("LOGIN_REQUIRED"), "probe у варианта " + c.id);
+  }
+  console.log("getVideoInfoSmart: needLogin и отсутствие лишнего запроса из расширения: OK");
   console.log("OK");
 })().catch((e) => {
   console.error("FAIL:", e.message);

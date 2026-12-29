@@ -406,6 +406,103 @@
       }
     }
 
+    // Запросы самого плеера (Resource Timing): в них есть pot и расшифрованный
+    // n. Плеер сейчас качает через SABR (sabr=1) — такие ссылки для скачивания
+    // не годятся, но их pot (и n для того же itag) можно подставить в обычные
+    // ссылки соответствующих клиентов. Свои запросы расширения
+    // (window.__ytdlOwnUrls) пропускаем — они заведомо не сработали.
+    function collectPlayed() {
+      const info = {
+        count: 0,
+        sabr: 0,
+        withPot: 0,
+        withN: 0,
+        played: [],
+        potByClient: {},
+        nByClient: {},
+        nByItag: {},
+        error: "",
+      };
+      try {
+        const own = window.__ytdlOwnUrls;
+        for (const e of performance.getEntriesByType("resource")) {
+          const u = e.name || "";
+          if (!/^https:\/\/[^/]*googlevideo\.com\/videoplayback/.test(u)) continue;
+          if (own && typeof own.has === "function" && own.has(u)) continue;
+          let url;
+          try {
+            url = new URL(u);
+          } catch (err) {
+            continue;
+          }
+          const sp = url.searchParams;
+          const isSabr = /[?&]sabr=1(?:&|$)/.test(u);
+          const c = sp.get("c") || "";
+          const pot = sp.get("pot") || "";
+          const n = sp.get("n") || "";
+          const itag = parseInt(sp.get("itag"), 10) || 0;
+          info.count++;
+          if (isSabr) info.sabr++;
+          if (pot) info.withPot++;
+          if (n) info.withN++;
+          if (c && pot) info.potByClient[c] = pot;
+          if (c && n) {
+            info.nByClient[c] = n;
+            if (itag) info.nByItag[c + "#" + itag] = n;
+          }
+          if (!isSabr && itag && !info.played.some((p) => p.url === u)) {
+            info.played.push({ itag, url: u });
+          }
+        }
+      } catch (e) {
+        info.error = (e && e.message) || String(e);
+      }
+      return info;
+    }
+
+    // Подставляет в ссылку pot (и при возможности расшифрованный n) из
+    // запросов плеера того же клиента. pot не привязан к формату, а n — к
+    // ссылке формата, поэтому чужой n берём только в экспериментальном
+    // варианте (withForeignN).
+    function fixUrl(u, info, withForeignN) {
+      if (!u || !info) return u;
+      try {
+        const x = new URL(u);
+        const sp = x.searchParams;
+        const c = sp.get("c") || "";
+        if (!c) return u;
+        const pot = info.potByClient[c];
+        const itag = parseInt(sp.get("itag"), 10) || 0;
+        let n = info.nByItag[c + "#" + itag] || "";
+        if (!n && withForeignN) n = info.nByClient[c] || "";
+        let changed = false;
+        if (pot && !sp.get("pot")) {
+          sp.set("pot", pot);
+          changed = true;
+        }
+        if (n && sp.get("n") && sp.get("n") !== n) {
+          sp.set("n", n);
+          changed = true;
+        }
+        return changed ? x.toString() : u;
+      } catch (e) {
+        return u;
+      }
+    }
+
+    function fixResponse(pr, info, withForeignN) {
+      try {
+        const copy = JSON.parse(JSON.stringify(pr));
+        const sd = (copy && copy.streamingData) || {};
+        for (const f of [].concat(sd.formats || [], sd.adaptiveFormats || [])) {
+          if (f && f.url) f.url = fixUrl(f.url, info, withForeignN);
+        }
+        return copy;
+      } catch (e) {
+        return pr;
+      }
+    }
+
     // Возвращаем строкой: так результат точно переносится между мирами
     // в Chrome и Firefox (structured clone / JSON).
     function pack() {
@@ -433,39 +530,63 @@
           }
         }
       }
+      const playedInfo = collectPlayed();
+      if (playedInfo.error) {
+        log.push("потоки плеера: " + playedInfo.error);
+      } else if (playedInfo.count) {
+        log.push(
+          "потоки плеера: " +
+            playedInfo.count +
+            " (sabr " +
+            playedInfo.sabr +
+            ", с pot " +
+            playedInfo.withPot +
+            (playedInfo.withN ? ", с n " + playedInfo.withN : "") +
+            ")"
+        );
+        const pots = Object.keys(playedInfo.potByClient);
+        if (pots.length) log.push("потоки плеера: pot для " + pots.join(", "));
+      }
       let bestJson = null;
       let altJson = null;
       if (best) {
         try {
-          bestJson = JSON.stringify(best);
+          bestJson = JSON.stringify(fixResponse(best, playedInfo, false));
         } catch (e) {
           log.push("ответ плеера: " + ((e && e.message) || e));
         }
       }
-      // Ссылки, которые плеер уже сам запрашивал (видны в Resource Timing):
-      // в них может быть pot/расшифрованный n. Свои запросы расширения
-      // (window.__ytdlOwnUrls) пропускаем — они заведомо не сработали.
-      const played = [];
+      const candidatesOut = [];
+      const extraOut = [];
       try {
-        const own = window.__ytdlOwnUrls;
-        for (const e of performance.getEntriesByType("resource")) {
-          const u = e.name || "";
-          if (!/^https:\/\/[^/]*googlevideo\.com\/videoplayback/.test(u)) continue;
-          if (/[?&]sabr=1/.test(u)) continue;
-          if (own && typeof own.has === "function" && own.has(u)) continue;
-          let itag = 0;
-          try {
-            itag = parseInt(new URL(u).searchParams.get("itag"), 10) || 0;
-          } catch (err) {}
-          if (!itag) continue;
-          if (played.some((p) => p.url === u)) continue;
-          played.push({ itag, url: u });
+        for (const cand of candidates) {
+          const fixedFormats = (cand.formats || []).map((f) =>
+            Object.assign({}, f, { url: fixUrl(f.url, playedInfo, false) })
+          );
+          candidatesOut.push({ name: cand.name, formats: fixedFormats });
+          // Запасной экспериментальный вариант: тот же поток, но с n от
+          // запроса плеера (на случай, если n всё же общий для клиента).
+          const extraFormats = [];
+          for (const f of cand.formats || []) {
+            const u2 = fixUrl(f.url, playedInfo, true);
+            if (u2 !== fixUrl(f.url, playedInfo, false)) {
+              extraFormats.push(Object.assign({}, f, { url: u2 }));
+            }
+          }
+          if (extraFormats.length) {
+            extraOut.push({ name: cand.name + " (n плеера)", formats: extraFormats });
+          }
         }
       } catch (e) {
-        log.push("потоки плеера: " + ((e && e.message) || e));
+        log.push("альтернативы: " + ((e && e.message) || e));
       }
+      for (const ex of extraOut) candidatesOut.push(ex);
       try {
-        altJson = JSON.stringify({ bestName, candidates, played });
+        altJson = JSON.stringify({
+          bestName,
+          candidates: candidatesOut,
+          played: playedInfo.played,
+        });
       } catch (e) {
         log.push("альтернативы: " + ((e && e.message) || e));
       }
@@ -643,34 +764,23 @@
       }
     }
     const TRUSTED_SOURCES = ["IOS_PRODUCER", "VISIONOS"];
+    const LOGIN_RE = /LOGIN_REQUIRED|Sign in to confirm|Войдите в аккаунт|подтвердить, что вы не бот/i;
+    // Если проба со страницы что-то вернула, запрос из расширения не нужен:
+    // все клиенты уже опрошены в контексте вкладки, а из расширения YouTube
+    // отвечает 403 (нет Origin youtube.com).
     if (pageInfo) {
       pageInfo.altFormats = altFormats;
       pageInfo.trusted = TRUSTED_SOURCES.indexOf(pageInfo.source) !== -1;
-    }
-    // Если ответ уже от trusted-клиента, он полный и рабочий — запасной
-    // запрос из расширения (обычно 403) не нужен.
-    if (pageInfo && (pageInfo.trusted || maxHeight(pageInfo) >= 1080)) {
       pageInfo.debug = log.join(" | ");
+      pageInfo.needLogin = !pageInfo.trusted && log.some((l) => LOGIN_RE.test(l));
       return pageInfo;
     }
-    let fetched = null;
-    try {
-      fetched = await getVideoInfo(url);
-    } catch (e) {
-      if (!pageInfo) throw e;
-    }
-    let best = pageInfo;
-    if (fetched && (!best || maxHeight(fetched) > maxHeight(best))) {
-      if (pageInfo) {
-        fetched.altFormats = pageInfo.formats
-          .map((f) => Object.assign({}, f, { source: pageInfo.source || "страница" }))
-          .concat(pageInfo.altFormats || []);
-      }
-      best = fetched;
-    }
-    if (!best) throw new Error("Не удалось получить данные видео");
-    best.debug = log.concat(getClientLog()).join(" | ");
-    return best;
+    const fetched = await getVideoInfo(url);
+    if (!fetched) throw new Error("Не удалось получить данные видео");
+    fetched.altFormats = altFormats;
+    fetched.debug = log.concat(getClientLog()).join(" | ");
+    fetched.needLogin = LOGIN_RE.test(fetched.debug);
+    return fetched;
   }
 
   // Главная функция: по URL страницы watch возвращает info о видео.
@@ -865,8 +975,12 @@
     }
 
     const probe = info.debug || "";
-    if (probe) {
-      for (const c of choices) c.download.probe = probe;
+    const needLogin = !!info.needLogin;
+    if (probe || needLogin) {
+      for (const c of choices) {
+        if (probe) c.download.probe = probe;
+        if (needLogin) c.download.needLogin = true;
+      }
     }
     return choices;
   }
