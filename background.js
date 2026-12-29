@@ -11,6 +11,7 @@ async function startDownload(download, saveAs, tabId) {
     filename: download.filename,
     saveAs: !!saveAs,
     tabId: tabId != null ? tabId : null,
+    source: download.source || "",
   };
   const job = download.merge
     ? {
@@ -21,6 +22,8 @@ async function startDownload(download, saveAs, tabId) {
         container: download.container,
         videoSize: download.videoSize || null,
         audioSize: download.audioSize || null,
+        videoAlts: download.videoAlts || [],
+        audioAlts: download.audioAlts || [],
       }
     : {
         ...base,
@@ -28,6 +31,7 @@ async function startDownload(download, saveAs, tabId) {
         url: download.url,
         mime: download.mime || "",
         size: download.size || null,
+        alts: download.alts || [],
       };
 
   // У каждой задачи свой ключ, чтобы две вкладки загрузки не перезаписали друг друга.

@@ -101,30 +101,84 @@
 
   const INNERTUBE_KEY = "AIzaSyAO_FJ2SlqU8Q4STEHLGCilw_Y9_11qcW8";
 
-  // Разные клиенты InnerTube: если один отдаёт урезанный список (только 360p),
-  // пробуем следующий. Порядок — от самых щедрых к обычному вебу.
+  // Разные клиенты InnerTube. Порядок — как в yt-dlp: первыми идут клиенты,
+  // которым googlevideo отдаёт потоки без PO-токена (tv_samsung, ios_producer,
+  // visionos), затем android_vr/ios/tv/web как запасные источники ссылок.
+  // noCookies: yt-dlp не отправляет cookies клиентам без SUPPORTS_COOKIES.
   const PLAYER_CLIENTS = [
     {
+      name: "TVHTML5_SAMSUNG",
+      client: {
+        clientName: "TVHTML5",
+        clientVersion: "5.20260707",
+        deviceMake: "Samsung",
+        deviceModel: "UKS9800",
+        userAgent:
+          "Mozilla/5.0 (SMART-TV; Linux; Tizen 2.4.0) AppleWebKit/538.1 (KHTML, like Gecko) Version/2.4.0 TV Safari/538.1",
+        osName: "Tizen",
+        osVersion: "2.4.0",
+        hl: "ru",
+        gl: "RU",
+      },
+    },
+    {
+      name: "IOS_PRODUCER",
+      noCookies: true,
+      client: {
+        clientName: "IOS_PRODUCER",
+        clientVersion: "0.147.945",
+        deviceMake: "Apple",
+        deviceModel: "iPhone16,2",
+        userAgent:
+          "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        osName: "iPhone",
+        osVersion: "18.3.2.22D82",
+        hl: "ru",
+        gl: "RU",
+      },
+    },
+    {
+      name: "VISIONOS",
+      noCookies: true,
+      client: {
+        clientName: "VISIONOS",
+        clientVersion: "1.02",
+        deviceMake: "Apple",
+        deviceModel: "RealityDevice17,1",
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15",
+        osName: "visionOS",
+        osVersion: "26.5.23O471",
+        hl: "ru",
+        gl: "RU",
+      },
+    },
+    {
       name: "ANDROID_VR",
+      noCookies: true,
       client: {
         clientName: "ANDROID_VR",
-        clientVersion: "1.62.27",
+        clientVersion: "1.65.10",
         androidSdkVersion: 32,
         osName: "Android",
         osVersion: "12L",
         deviceMake: "Oculus",
         deviceModel: "Quest 3",
+        userAgent:
+          "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         hl: "ru",
         gl: "RU",
       },
     },
     {
       name: "IOS",
+      noCookies: true,
       client: {
         clientName: "IOS",
-        clientVersion: "20.10.4",
+        clientVersion: "21.26.4",
         deviceMake: "Apple",
         deviceModel: "iPhone16,2",
+        userAgent: "com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         osName: "iPhone",
         osVersion: "18.3.2.22D82",
         hl: "ru",
@@ -135,7 +189,9 @@
       name: "TVHTML5",
       client: {
         clientName: "TVHTML5",
-        clientVersion: "7.20250311.16.00",
+        clientVersion: "7.20260707.07.00",
+        userAgent:
+          "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
         hl: "ru",
         gl: "RU",
       },
@@ -144,7 +200,7 @@
       name: "WEB",
       client: {
         clientName: "WEB",
-        clientVersion: "2.20250601.00.00",
+        clientVersion: "2.20260708.00.00",
         hl: "ru",
         gl: "RU",
       },
@@ -274,17 +330,30 @@
   async function tabProbe(videoId, clients, fallbackKey) {
     const log = [];
     let best = null;
+    let bestName = null;
     let bestH = -1;
+    const candidates = [];
 
     function consider(name, pr) {
       const sd = (pr && pr.streamingData) || {};
       const fmts = [].concat(sd.formats || [], sd.adaptiveFormats || []);
       let h = 0;
       let usable = 0;
+      const usableFormats = [];
       for (const f of fmts) {
         // Потоки с signatureCipher (без прямой ссылки) нам не годятся.
         if (!f.url) continue;
         usable++;
+        usableFormats.push({
+          itag: f.itag,
+          url: f.url,
+          mimeType: f.mimeType,
+          quality: f.quality,
+          height: f.height,
+          bitrate: f.bitrate,
+          audioQuality: f.audioQuality,
+          contentLength: f.contentLength,
+        });
         if (String(f.mimeType || "").startsWith("video/") && (f.height || 0) > h) {
           h = f.height || 0;
         }
@@ -292,9 +361,15 @@
       log.push(
         name + ": " + fmts.length + " пот., " + usable + " с url" + (h ? ", до " + h + "p" : "")
       );
+      if (usableFormats.length) {
+        candidates.push({ name, formats: usableFormats });
+      }
+      // При равном качестве остаётся ответ самого плеера страницы: его
+      // ссылки уже привязаны к текущей сессии и работают из вкладки.
       if (usable && h > bestH) {
         bestH = h;
         best = pr;
+        bestName = name;
       }
     }
 
@@ -302,6 +377,7 @@
     // в Chrome и Firefox (structured clone / JSON).
     function pack() {
       let bestJson = null;
+      let altJson = null;
       if (best) {
         try {
           bestJson = JSON.stringify(best);
@@ -309,7 +385,31 @@
           log.push("ответ плеера: " + ((e && e.message) || e));
         }
       }
-      return { bestJson, log };
+      // Ссылки, которые плеер уже сам запрашивал (видны в Resource Timing):
+      // в них могут быть pot и другие актуальные параметры.
+      const played = [];
+      try {
+        for (const e of performance.getEntriesByType("resource")) {
+          const u = e.name || "";
+          if (!/^https:\/\/[^/]*googlevideo\.com\/videoplayback/.test(u)) continue;
+          if (/[?&]sabr=1/.test(u)) continue;
+          let itag = 0;
+          try {
+            itag = parseInt(new URL(u).searchParams.get("itag"), 10) || 0;
+          } catch (err) {}
+          if (!itag) continue;
+          if (played.some((p) => p.url === u)) continue;
+          played.push({ itag, url: u });
+        }
+      } catch (e) {
+        log.push("потоки плеера: " + ((e && e.message) || e));
+      }
+      try {
+        altJson = JSON.stringify({ bestName, candidates, played });
+      } catch (e) {
+        log.push("альтернативы: " + ((e && e.message) || e));
+      }
+      return { bestJson, bestName, altJson, log };
     }
 
     try {
@@ -321,55 +421,61 @@
       log.push("плеер: " + ((e && e.message) || e));
     }
 
-    if (bestH >= 2160) return pack();
-
     const cfg = (window.ytcfg && window.ytcfg.data_) || {};
     const key = cfg.INNERTUBE_API_KEY || fallbackKey;
     const baseClient = (cfg.INNERTUBE_CONTEXT && cfg.INNERTUBE_CONTEXT.client) || {};
     const visitorData = baseClient.visitorData || cfg.VISITOR_DATA || "";
 
-    for (const c of clients) {
-      if (!videoId) break;
-      try {
-        let client;
-        if (c.name === "WEB" && baseClient.clientName) {
-          client = Object.assign({}, baseClient, { hl: "ru", gl: "RU" });
-        } else {
-          client = Object.assign({}, c.client);
-          if (visitorData) client.visitorData = visitorData;
-        }
-        const r = await fetch(
-          "/youtubei/v1/player?key=" + encodeURIComponent(key) + "&prettyPrint=false",
-          {
-            method: "POST",
-            credentials: "include",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              context: { client: client },
-              videoId: videoId,
-              contentCheckOk: true,
-              racyCheckOk: true,
-            }),
+    // Запрашиваем всех клиентов (параллельно), чтобы собрать запасные ссылки
+    // на каждый поток: если ссылка одного клиента отдаёт 403, сработает другой.
+    if (videoId) {
+      const results = await Promise.all(
+        clients.map(async (c) => {
+          try {
+            let client;
+            if (c.name === "WEB" && baseClient.clientName) {
+              client = Object.assign({}, baseClient, { hl: "ru", gl: "RU" });
+            } else {
+              client = Object.assign({}, c.client);
+              if (visitorData) client.visitorData = visitorData;
+            }
+            const r = await fetch(
+              "/youtubei/v1/player?key=" + encodeURIComponent(key) + "&prettyPrint=false",
+              {
+                method: "POST",
+                credentials: c.noCookies ? "omit" : "include",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  context: { client: client },
+                  videoId: videoId,
+                  contentCheckOk: true,
+                  racyCheckOk: true,
+                }),
+              }
+            );
+            if (!r.ok) return { name: c.name, err: "HTTP " + r.status };
+            const j = await r.json();
+            if (!j || !j.streamingData) {
+              const ps = j && j.playabilityStatus;
+              return {
+                name: c.name,
+                err:
+                  (ps && (ps.status + (ps.reason ? " " + ps.reason : ""))) ||
+                  "нет streamingData",
+              };
+            }
+            return { name: c.name, j };
+          } catch (e) {
+            return { name: c.name, err: (e && e.message) || String(e) };
           }
-        );
-        if (!r.ok) {
-          log.push(c.name + ": HTTP " + r.status);
+        })
+      );
+      for (const r of results) {
+        if (r.err) {
+          log.push(r.name + ": " + r.err);
           continue;
         }
-        const j = await r.json();
-        if (!j || !j.streamingData) {
-          const ps = j && j.playabilityStatus;
-          log.push(
-            c.name +
-              ": " +
-              ((ps && (ps.status + (ps.reason ? " " + ps.reason : ""))) || "нет streamingData")
-          );
-          continue;
-        }
-        consider(c.name, j);
-        if (bestH >= 2160) break;
-      } catch (e) {
-        log.push(c.name + ": " + ((e && e.message) || e));
+        consider(r.name, r.j);
       }
     }
     return pack();
@@ -380,6 +486,7 @@
     const videoId = extractVideoId(url);
     let log = [];
     let pageInfo = null;
+    const altFormats = [];
     if (tab && tab.id != null && videoId) {
       try {
         const [res] = await ext.scripting.executeScript({
@@ -394,12 +501,56 @@
         const out = res && res.result;
         if (out) {
           log = log.concat(out.log || []);
+          const bestName = out.bestName || null;
           if (out.bestJson) {
             try {
               pageInfo = infoFromPlayerResponse(JSON.parse(out.bestJson));
-              if (pageInfo) pageInfo.source = "страница";
+              if (pageInfo) pageInfo.source = bestName || "страница";
             } catch (e) {
               log.push("разбор ответа: " + ((e && e.message) || e));
+            }
+          }
+          // Запасные ссылки на те же потоки (по itag) из других ответов:
+          // если основная ссылка отдаёт 403, вкладка загрузки попробует их.
+          if (out.altJson) {
+            try {
+              const seen = new Set(
+                (pageInfo ? pageInfo.formats : []).map((f) => f.url)
+              );
+              const parsedAlts = JSON.parse(out.altJson);
+              // Сначала — ссылки, которые уже запрашивал сам плеер страницы
+              // (в них может быть pot и прочие актуальные параметры).
+              const AUDIO_ITAGS = new Set([
+                139, 140, 141, 249, 250, 251, 256, 258, 325, 328, 338,
+              ]);
+              for (const p of parsedAlts.played || []) {
+                if (!p || !p.url || seen.has(p.url)) continue;
+                seen.add(p.url);
+                const isAudio = AUDIO_ITAGS.has(p.itag);
+                altFormats.push({
+                  itag: p.itag,
+                  url: p.url,
+                  isAudio,
+                  isVideo: !isAudio,
+                  source: "плеер-поток",
+                });
+              }
+              for (const cand of parsedAlts.candidates || []) {
+                if (cand.name === bestName) continue;
+                const altInfo = infoFromPlayerResponse({
+                  videoDetails: { videoId, title: "alt", lengthSeconds: null },
+                  streamingData: { formats: cand.formats || [] },
+                });
+                if (!altInfo) continue;
+                for (const f of altInfo.formats) {
+                  if (!f.url || seen.has(f.url)) continue;
+                  seen.add(f.url);
+                  f.source = cand.name;
+                  altFormats.push(f);
+                }
+              }
+            } catch (e) {
+              log.push("альтернативы: " + ((e && e.message) || e));
             }
           }
         }
@@ -407,6 +558,7 @@
         log.push("вкладка: " + ((e && e.message) || e));
       }
     }
+    if (pageInfo) pageInfo.altFormats = altFormats;
     if (pageInfo && maxHeight(pageInfo) >= 1080) {
       pageInfo.debug = log.join(" | ");
       return pageInfo;
@@ -418,7 +570,14 @@
       if (!pageInfo) throw e;
     }
     let best = pageInfo;
-    if (fetched && (!best || maxHeight(fetched) > maxHeight(best))) best = fetched;
+    if (fetched && (!best || maxHeight(fetched) > maxHeight(best))) {
+      if (pageInfo) {
+        fetched.altFormats = pageInfo.formats
+          .map((f) => Object.assign({}, f, { source: pageInfo.source || "страница" }))
+          .concat(pageInfo.altFormats || []);
+      }
+      best = fetched;
+    }
     if (!best) throw new Error("Не удалось получить данные видео");
     best.debug = log.concat(getClientLog()).join(" | ");
     return best;
@@ -456,10 +615,25 @@
   //  - "Лучшее качество" (видео + звук, склейка)
   //  - каждое доступное качество
   //  - "Только звук"
+  function altsFor(format, altFormats, kind) {
+    const out = [];
+    if (!format || !Array.isArray(altFormats)) return out;
+    for (const a of altFormats) {
+      if (!a || !a.url || a.itag !== format.itag) continue;
+      if (kind === "video" ? !a.isVideo : !a.isAudio) continue;
+      if (a.url === format.url) continue;
+      if (out.some((x) => x.url === a.url)) continue;
+      out.push({ url: a.url, source: a.source || "" });
+    }
+    return out;
+  }
+
   function buildChoices(info) {
     const choices = [];
     const videoFormats = info.formats.filter((f) => f.isVideo);
     const audioFormats = info.formats.filter((f) => f.isAudio);
+    const source = info.source || "";
+    const altFormats = info.altFormats || [];
 
     // Группируем видеоформаты по метке качества, preferring mp4.
     const byLabel = new Map();
@@ -491,6 +665,8 @@
             filename: filenameFor(info, label, v.container),
             mime: v.mime,
             size: v.contentLength,
+            source,
+            alts: altsFor(v, altFormats, "video"),
           },
         });
       } else {
@@ -509,6 +685,9 @@
               filename: filenameFor(info, label, v.container),
               videoSize: v.contentLength,
               audioSize: a.contentLength,
+              source,
+              videoAlts: altsFor(v, altFormats, "video"),
+              audioAlts: altsFor(a, altFormats, "audio"),
             },
           });
         } else {
@@ -521,6 +700,8 @@
               filename: filenameFor(info, label, v.container),
               mime: v.mime,
               size: v.contentLength,
+              source,
+              alts: altsFor(v, altFormats, "video"),
             },
           });
         }
@@ -546,6 +727,9 @@
             filename: filenameFor(info, label || "", bestVideo.container),
             videoSize: bestVideo.contentLength,
             audioSize: a.contentLength,
+            source,
+            videoAlts: altsFor(bestVideo, altFormats, "video"),
+            audioAlts: altsFor(a, altFormats, "audio"),
           },
         });
       } else {
@@ -558,6 +742,8 @@
             filename: filenameFor(info, label, bestVideo.container),
             mime: bestVideo.mime,
             size: bestVideo.contentLength,
+            source,
+            alts: altsFor(bestVideo, altFormats, "video"),
           },
         });
       }
@@ -582,6 +768,8 @@
           filename: sanitizeFilename(info.title) + " [audio]." + audioExt,
           mime: bestAudio.mime,
           size: bestAudio.contentLength,
+          source,
+          alts: altsFor(bestAudio, altFormats, "audio"),
         },
       });
     }

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "YouTube Downloader",
   "description": "Скачивает видео с YouTube в один файл: видео + звук склеиваются прямо в браузере.",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "browser_specific_settings": {
     "gecko": {
       "id": "youtube-downloader@tynfolz.github.io",
